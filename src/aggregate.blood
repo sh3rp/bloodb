@@ -1,0 +1,483 @@
+namespace bloodb.aggregate
+
+priv fn ascii_case(s: str, upper: bool) -> str from {} {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if upper && c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else if !upper && c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn val_truthy(v: bloodb.bson.BsonVal) -> bool {
+    match v {
+        bloodb.bson.BsonVal.Null => false,
+        bloodb.bson.BsonVal.Bool(b) => b,
+        bloodb.bson.BsonVal.Int32(n) => n != 0i32,
+        bloodb.bson.BsonVal.Int64(n) => n != 0i64,
+        bloodb.bson.BsonVal.Double(f) => f != 0.0,
+        _ => true,
+    }
+}
+
+pub fn eval_expr(expr: bloodb.bson.BsonVal, doc: bloodb.bson.BsonDoc) -> bloodb.bson.BsonVal from {} {
+    match expr {
+        bloodb.bson.BsonVal.Str(s) => {
+            if s.starts_with("$$") && s.len() > 1u64 {
+                let path = s[1u64..s.len()].clone()
+                return bloodb.bson.get_path(doc, path) ?? bloodb.bson.BsonVal.Null
+            }
+            bloodb.bson.BsonVal.Str(s.clone())
+        }
+        bloodb.bson.BsonVal.Doc(d) => {
+            if d.fields.len() == 1u64 && d.fields[0u64].key.starts_with("$$") {
+                let op = d.fields[0u64].key
+                let arg = d.fields[0u64].val.clone()
+                if op == "$$literal" { return arg.clone() }
+                if op == "$$toLower" {
+                    if eval_expr(arg, doc) is bloodb.bson.BsonVal.Str(s) {
+                        return bloodb.bson.BsonVal.Str(ascii_case(s, false))
+                    }
+                    return bloodb.bson.BsonVal.Str("")
+                }
+                if op == "$$toUpper" {
+                    if eval_expr(arg, doc) is bloodb.bson.BsonVal.Str(s) {
+                        return bloodb.bson.BsonVal.Str(ascii_case(s, true))
+                    }
+                    return bloodb.bson.BsonVal.Str("")
+                }
+                if op == "$$size" {
+                    if eval_expr(arg, doc) is bloodb.bson.BsonVal.Array(arr) {
+                        return bloodb.bson.BsonVal.Int64(arr.len().to_i64())
+                    }
+                    return bloodb.bson.BsonVal.Int64(0i64)
+                }
+                if op == "$$concat" {
+                    if arg is bloodb.bson.BsonVal.Array(items) {
+                        let out = ""
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            if eval_expr(items[i].clone(), doc) is bloodb.bson.BsonVal.Str(s) {
+                                out.push(s)
+                            }
+                            i = i + 1u64
+                        }
+                        return bloodb.bson.BsonVal.Str(out)
+                    }
+                }
+                if op == "$$add" || op == "$$multiply" {
+                    if arg is bloodb.bson.BsonVal.Array(items) {
+                        let acc = if op == "$$add" { 0.0 } else { 1.0 }
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            let fv = bloodb.bson.as_f64(eval_expr(items[i].clone(), doc)) ?? 0.0
+                            acc = if op == "$$add" { acc + fv } else { acc * fv }
+                            i = i + 1u64
+                        }
+                        return bloodb.bson.BsonVal.Double(acc)
+                    }
+                }
+                if op == "$$subtract" || op == "$$divide" {
+                    if arg is bloodb.bson.BsonVal.Array(items) {
+                        if items.len() >= 2u64 {
+                            let a = bloodb.bson.as_f64(eval_expr(items[0u64].clone(), doc)) ?? 0.0
+                            let b = bloodb.bson.as_f64(eval_expr(items[1u64].clone(), doc)) ?? 0.0
+                            if op == "$$subtract" { return bloodb.bson.BsonVal.Double(a - b) }
+                            if b != 0.0 { return bloodb.bson.BsonVal.Double(a / b) }
+                            return bloodb.bson.BsonVal.Null
+                        }
+                    }
+                }
+                if op == "$$cond" {
+                    if arg is bloodb.bson.BsonVal.Array(items) {
+                        if items.len() >= 3u64 {
+                            let cond_ok = val_truthy(eval_expr(items[0u64].clone(), doc))
+                            return eval_expr(if cond_ok { items[1u64].clone() } else { items[2u64].clone() }, doc)
+                        }
+                    } else if arg is bloodb.bson.BsonVal.Doc(cd) {
+                        let cond_ok = match cd.get("if") {
+                            .Some(e) => val_truthy(eval_expr(e, doc)),
+                            .None => false,
+                        }
+                        if cond_ok {
+                            if cd.get("then") is .Some(e) { return eval_expr(e, doc) }
+                        } else {
+                            if cd.get("else") is .Some(e) { return eval_expr(e, doc) }
+                        }
+                        return bloodb.bson.BsonVal.Null
+                    }
+                }
+            }
+            // Otherwise evaluate each field of sub-document (e.g. compound _id in $group)
+            let out = bloodb.bson.BsonDoc.new()
+            let i: u64 = 0u64
+            while i < d.fields.len() {
+                let v = eval_expr(d.fields[i].val.clone(), doc)
+                out.push(d.fields[i].key, move v)
+                i = i + 1u64
+            }
+            bloodb.bson.BsonVal.Doc(move out)
+        }
+        bloodb.bson.BsonVal.Array(items) => {
+            let out: Vec<bloodb.bson.BsonVal> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(eval_expr(items[i].clone(), doc))
+                i = i + 1u64
+            }
+            bloodb.bson.BsonVal.Array(move out)
+        }
+        other => other.clone(),
+    }
+}
+
+priv struct GroupBucket {
+    id_val: bloodb.bson.BsonVal,
+    docs: Vec<bloodb.bson.BsonDoc>,
+}
+
+priv fn compute_accumulator(acc_doc: bloodb.bson.BsonDoc, docs: Vec<bloodb.bson.BsonDoc>) -> bloodb.bson.BsonVal {
+    if acc_doc.fields.is_empty() { return bloodb.bson.BsonVal.Null }
+    let op = acc_doc.fields[0u64].key
+    let expr = acc_doc.fields[0u64].val.clone()
+
+    if op == "$$sum" {
+        let sum_f = 0.0
+        let all_int = true
+        let sum_i: i64 = 0i64
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let v = eval_expr(expr.clone(), docs[i])
+            match v {
+                bloodb.bson.BsonVal.Int32(n) => {
+                    sum_i = sum_i + n.to_i64()
+                    sum_f = sum_f + n.to_f64()
+                }
+                bloodb.bson.BsonVal.Int64(n) => {
+                    sum_i = sum_i + n
+                    sum_f = sum_f + n.to_f64()
+                }
+                bloodb.bson.BsonVal.Double(f) => {
+                    all_int = false
+                    sum_f = sum_f + f
+                }
+                _ => ()
+            }
+            i = i + 1u64
+        }
+        return if all_int { bloodb.bson.BsonVal.Int64(sum_i) } else { bloodb.bson.BsonVal.Double(sum_f) }
+    }
+    if op == "$$avg" {
+        let sum_f = 0.0
+        let cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < docs.len() {
+            if bloodb.bson.as_f64(eval_expr(expr.clone(), docs[i])) is .Some(f) {
+                sum_f = sum_f + f
+                cnt = cnt + 1u64
+            }
+            i = i + 1u64
+        }
+        if cnt == 0u64 { return bloodb.bson.BsonVal.Null }
+        return bloodb.bson.BsonVal.Double(sum_f / cnt.to_f64())
+    }
+    if op == "$$min" || op == "$$max" {
+        let best: Option<bloodb.bson.BsonVal> = .None
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let v = eval_expr(expr.clone(), docs[i])
+            if !(v is bloodb.bson.BsonVal.Null) {
+                best = match best {
+                    .None => .Some(move v),
+                    .Some(cur) => {
+                        let c = bloodb.bson.bson_cmp(v, cur)
+                        if (op == "$$min" && c < 0i32) || (op == "$$max" && c > 0i32) {
+                            .Some(move v)
+                        } else {
+                            .Some(move cur)
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        return best ?? bloodb.bson.BsonVal.Null
+    }
+    if op == "$$first" {
+        if docs.is_empty() { return bloodb.bson.BsonVal.Null }
+        return eval_expr(expr, docs[0u64])
+    }
+    if op == "$$last" {
+        if docs.is_empty() { return bloodb.bson.BsonVal.Null }
+        return eval_expr(expr, docs[docs.len() - 1u64])
+    }
+    if op == "$$push" {
+        let out: Vec<bloodb.bson.BsonVal> = Vec.with_capacity(docs.len())
+        let i: u64 = 0u64
+        while i < docs.len() {
+            out.push(eval_expr(expr.clone(), docs[i]))
+            i = i + 1u64
+        }
+        return bloodb.bson.BsonVal.Array(move out)
+    }
+    if op == "$$addToSet" {
+        let out: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let seen: Set<str> = Set.new()
+        let i: u64 = 0u64
+        while i < docs.len() {
+            let v = eval_expr(expr.clone(), docs[i])
+            let k = bloodb.bson.canonical_key(v)
+            if seen.insert(move k) {
+                out.push(move v)
+            }
+            i = i + 1u64
+        }
+        return bloodb.bson.BsonVal.Array(move out)
+    }
+    bloodb.bson.BsonVal.Null
+}
+
+priv fn run_group(docs: Vec<bloodb.bson.BsonDoc>, spec: bloodb.bson.BsonDoc) -> Vec<bloodb.bson.BsonDoc> {
+    let id_expr = spec.get("_id") ?? bloodb.bson.BsonVal.Null
+    let buckets: Vec<GroupBucket> = Vec.new()
+    let key_to_idx: Map<str, u64> = Map.new()
+
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let d = docs[i]
+        let id_v = eval_expr(id_expr.clone(), d)
+        let k = bloodb.bson.canonical_key(id_v)
+        if key_to_idx.lookup(k) is .Some(bi) {
+            buckets[bi].docs.push(d.clone())
+        } else {
+            let new_idx = buckets.len()
+            let gdocs: Vec<bloodb.bson.BsonDoc> = Vec.new()
+            gdocs.push(d.clone())
+            buckets.push(GroupBucket { id_val: move id_v, docs: gdocs })
+            key_to_idx.insert(move k, new_idx)
+        }
+        i = i + 1u64
+    }
+
+    let out: Vec<bloodb.bson.BsonDoc> = Vec.with_capacity(buckets.len())
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        let row = bloodb.bson.BsonDoc.new()
+        row.push("_id", buckets[bi].id_val.clone())
+        let fi: u64 = 0u64
+        while fi < spec.fields.len() {
+            let fk = spec.fields[fi].key
+            if fk != "_id" {
+                if spec.fields[fi].val is bloodb.bson.BsonVal.Doc(acc_d) {
+                    let av = compute_accumulator(acc_d, buckets[bi].docs)
+                    row.push(fk, move av)
+                }
+            }
+            fi = fi + 1u64
+        }
+        out.push(move row)
+        bi = bi + 1u64
+    }
+    out
+}
+
+priv fn run_project_stage(docs: Vec<bloodb.bson.BsonDoc>, spec: bloodb.bson.BsonDoc) -> Vec<bloodb.bson.BsonDoc> {
+    let out: Vec<bloodb.bson.BsonDoc> = Vec.with_capacity(docs.len())
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let d = docs[i]
+        let base = bloodb.query.apply_projection(d, spec)
+        // Also evaluate computed expression fields (strings starting with `$` or operator sub-docs)
+        let j: u64 = 0u64
+        while j < spec.fields.len() {
+            let k = spec.fields[j].key
+            let v = spec.fields[j].val.clone()
+            let is_expr = match v {
+                bloodb.bson.BsonVal.Str(s) => s.starts_with("$$"),
+                bloodb.bson.BsonVal.Doc(_) => true,
+                _ => false,
+            }
+            if is_expr {
+                let ev = eval_expr(v, d)
+                bloodb.bson.set_path(mut base, k, move ev)
+            }
+            j = j + 1u64
+        }
+        out.push(move base)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn run_pipeline(move input: Vec<bloodb.bson.BsonDoc>, pipeline: Vec<bloodb.bson.BsonVal>) -> Vec<bloodb.bson.BsonDoc> {
+    let docs = move input
+    let si: u64 = 0u64
+    while si < pipeline.len() {
+        if pipeline[si] is bloodb.bson.BsonVal.Doc(stage) {
+            if !stage.fields.is_empty() {
+                let op = stage.fields[0u64].key
+                let arg = stage.fields[0u64].val.clone()
+
+                if op == "$$match" {
+                    if arg is bloodb.bson.BsonVal.Doc(filter) {
+                        let kept: Vec<bloodb.bson.BsonDoc> = Vec.new()
+                        let i: u64 = 0u64
+                        while i < docs.len() {
+                            if bloodb.query.matches(docs[i], filter) {
+                                kept.push(docs[i].clone())
+                            }
+                            i = i + 1u64
+                        }
+                        docs = kept
+                    }
+                } else if op == "$$sort" {
+                    if arg is bloodb.bson.BsonVal.Doc(sort_spec) {
+                        docs.sort_by { a, b => bloodb.query.compare_docs_by_sort(a, b, sort_spec) }
+                    }
+                } else if op == "$$skip" {
+                    let n = match arg {
+                        bloodb.bson.BsonVal.Int32(x) => if x > 0i32 { x.to_u64() } else { 0u64 },
+                        bloodb.bson.BsonVal.Int64(x) => if x > 0i64 { x.to_u64() } else { 0u64 },
+                        _ => 0u64,
+                    }
+                    if n >= docs.len() {
+                        docs = Vec.new()
+                    } else if n > 0u64 {
+                        let sliced: Vec<bloodb.bson.BsonDoc> = Vec.with_capacity(docs.len() - n)
+                        let i = n
+                        while i < docs.len() {
+                            sliced.push(docs[i].clone())
+                            i = i + 1u64
+                        }
+                        docs = sliced
+                    }
+                } else if op == "$$limit" {
+                    let n = match arg {
+                        bloodb.bson.BsonVal.Int32(x) => if x >= 0i32 { x.to_u64() } else { 0u64 },
+                        bloodb.bson.BsonVal.Int64(x) => if x >= 0i64 { x.to_u64() } else { 0u64 },
+                        _ => docs.len(),
+                    }
+                    if n < docs.len() {
+                        let sliced: Vec<bloodb.bson.BsonDoc> = Vec.with_capacity(n)
+                        let i: u64 = 0u64
+                        while i < n {
+                            sliced.push(docs[i].clone())
+                            i = i + 1u64
+                        }
+                        docs = sliced
+                    }
+                } else if op == "$$group" {
+                    if arg is bloodb.bson.BsonVal.Doc(spec) {
+                        docs = run_group(docs, spec)
+                    }
+                } else if op == "$$project" {
+                    if arg is bloodb.bson.BsonVal.Doc(spec) {
+                        docs = run_project_stage(docs, spec)
+                    }
+                } else if op == "$$addFields" || op == "$$set" {
+                    if arg is bloodb.bson.BsonVal.Doc(spec) {
+                        let i: u64 = 0u64
+                        while i < docs.len() {
+                            let j: u64 = 0u64
+                            while j < spec.fields.len() {
+                                let v = eval_expr(spec.fields[j].val.clone(), docs[i])
+                                bloodb.bson.set_path(mut docs[i], spec.fields[j].key, move v)
+                                j = j + 1u64
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                } else if op == "$$unset" {
+                    let fields_to_rm: Vec<str> = Vec.new()
+                    match arg {
+                        bloodb.bson.BsonVal.Str(s) => fields_to_rm.push(s.clone()),
+                        bloodb.bson.BsonVal.Array(arr) => {
+                            let k: u64 = 0u64
+                            while k < arr.len() {
+                                if arr[k] is bloodb.bson.BsonVal.Str(s) { fields_to_rm.push(s.clone()) }
+                                k = k + 1u64
+                            }
+                        }
+                        _ => ()
+                    }
+                    let i: u64 = 0u64
+                    while i < docs.len() {
+                        let k: u64 = 0u64
+                        while k < fields_to_rm.len() {
+                            let _ = bloodb.bson.unset_path(mut docs[i], fields_to_rm[k])
+                            k = k + 1u64
+                        }
+                        i = i + 1u64
+                    }
+                } else if op == "$$count" {
+                    let field_name = match arg {
+                        bloodb.bson.BsonVal.Str(s) => s,
+                        _ => "count",
+                    }
+                    let cnt = docs.len().to_i64()
+                    let next: Vec<bloodb.bson.BsonDoc> = Vec.new()
+                    if cnt > 0i64 {
+                        let row = bloodb.bson.BsonDoc.new()
+                        row.push_i64(field_name, cnt)
+                        next.push(move row)
+                    }
+                    docs = next
+                } else if op == "$$unwind" {
+                    let path_str = match arg {
+                        bloodb.bson.BsonVal.Str(s) => s.clone(),
+                        bloodb.bson.BsonVal.Doc(d) => d.get_str("path") ?? "",
+                        _ => "",
+                    }
+                    let preserve_empty = match arg {
+                        bloodb.bson.BsonVal.Doc(d) => d.get_bool("preserveNullAndEmptyArrays") ?? false,
+                        _ => false,
+                    }
+                    let clean_path = if path_str.starts_with("$$") { path_str[1u64..path_str.len()].clone() } else { path_str }
+                    if !clean_path.is_empty() {
+                        let unwound: Vec<bloodb.bson.BsonDoc> = Vec.new()
+                        let i: u64 = 0u64
+                        while i < docs.len() {
+                            let d = docs[i]
+                            match bloodb.bson.get_path(d, clean_path) {
+                                .Some(bloodb.bson.BsonVal.Array(arr)) => {
+                                    if arr.is_empty() {
+                                        if preserve_empty {
+                                            let copy = d.clone()
+                                            let _ = bloodb.bson.unset_path(mut copy, clean_path)
+                                            unwound.push(move copy)
+                                        }
+                                    } else {
+                                        let k: u64 = 0u64
+                                        while k < arr.len() {
+                                            let copy = d.clone()
+                                            bloodb.bson.set_path(mut copy, clean_path, arr[k].clone())
+                                            unwound.push(move copy)
+                                            k = k + 1u64
+                                        }
+                                    }
+                                }
+                                .Some(_) => unwound.push(d.clone()),
+                                .None => {
+                                    if preserve_empty { unwound.push(d.clone()) }
+                                }
+                            }
+                            i = i + 1u64
+                        }
+                        docs = unwound
+                    }
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    docs
+}

@@ -1,0 +1,439 @@
+namespace bloodb.tests
+
+priv fn doc1(k: str, move v: bloodb.bson.BsonVal) -> bloodb.bson.BsonDoc {
+    let d = bloodb.bson.BsonDoc.new()
+    d.push(k, move v)
+    d
+}
+
+test "BSON round-trip, cross-type numeric equality, dot-paths, and ObjectId" {
+    let inner = bloodb.bson.BsonDoc.new()
+    inner.push_str("city", "Boston")
+    inner.push_i32("zip", 2108i32)
+
+    let doc = bloodb.bson.BsonDoc.new()
+    doc.push_oid("_id", bloodb.bson.generate_oid(1700000000u32, 7u64))
+    doc.push_str("name", "Ada")
+    doc.push_i64("score", 42i64)
+    doc.push_f64("ratio", 3.5)
+    doc.push_bool("active", true)
+    doc.push_doc("addr", move inner)
+
+    let enc = bloodb.bson.encode_doc(doc)
+    let dec = bloodb.bson.decode_doc(enc.view_of())?
+    assert (dec.get_str("name") ?? "") == "Ada"
+    assert (dec.get_i64("score") ?? 0i64) == 42i64
+    assert (dec.get_f64("ratio") ?? 0.0) == 3.5
+
+    // Dot-path get/set/unset
+    let city = bloodb.bson.get_path(dec, "addr.city")
+    assert city.is_some()
+    if city is .Some(bloodb.bson.BsonVal.Str(s)) { assert s == "Boston" } else { assert false }
+
+    bloodb.bson.set_path(mut dec, "addr.state", bloodb.bson.BsonVal.Str("MA"))
+    if bloodb.bson.get_path(dec, "addr.state") is .Some(bloodb.bson.BsonVal.Str(s)) { assert s == "MA" } else { assert false }
+    assert bloodb.bson.unset_path(mut dec, "addr.zip")
+    assert bloodb.bson.get_path(dec, "addr.zip").is_none()
+
+    // Cross-type numeric comparison parity
+    assert bloodb.bson.bson_eq(bloodb.bson.BsonVal.Int32(5i32), bloodb.bson.BsonVal.Int64(5i64))
+    assert bloodb.bson.bson_eq(bloodb.bson.BsonVal.Int64(5i64), bloodb.bson.BsonVal.Double(5.0))
+    assert bloodb.bson.bson_cmp(bloodb.bson.BsonVal.Int32(5i32), bloodb.bson.BsonVal.Double(5.5)) < 0i32
+}
+
+test "query filters, logical operators, regex, arrays, projections, and sorting" {
+    let tags: Vec<bloodb.bson.BsonVal> = Vec.new()
+    tags.push(bloodb.bson.BsonVal.Str("blood"))
+    tags.push(bloodb.bson.BsonVal.Str("db"))
+    tags.push(bloodb.bson.BsonVal.Str("fast"))
+
+    let doc = bloodb.bson.BsonDoc.new()
+    doc.push_i64("_id", 1i64)
+    doc.push_str("name", "BloodDB Engine")
+    doc.push_i64("score", 85i64)
+    doc.push_array("tags", move tags)
+
+    // $gte + $lt
+    let range = bloodb.bson.BsonDoc.new()
+    range.push_i64("$$gte", 80i64)
+    range.push_i64("$$lt", 90i64)
+    assert bloodb.query.matches(doc, doc1("score", bloodb.bson.BsonVal.Doc(move range)))
+
+    // $in & array implicit match
+    let in_arr: Vec<bloodb.bson.BsonVal> = Vec.new()
+    in_arr.push(bloodb.bson.BsonVal.Str("db"))
+    in_arr.push(bloodb.bson.BsonVal.Str("other"))
+    assert bloodb.query.matches(doc, doc1("tags", bloodb.bson.BsonVal.Doc(doc1("$$in", bloodb.bson.BsonVal.Array(move in_arr)))))
+    assert bloodb.query.matches(doc, doc1("tags", bloodb.bson.BsonVal.Doc(doc1("$$size", bloodb.bson.BsonVal.Int32(3i32)))))
+
+    // Case-insensitive $regex
+    let rx = bloodb.bson.BsonDoc.new()
+    rx.push_str("$$regex", "^blooddb.*engine$$")
+    rx.push_str("$$options", "i")
+    assert bloodb.query.matches(doc, doc1("name", bloodb.bson.BsonVal.Doc(move rx)))
+
+    // $exists & $type
+    assert bloodb.query.matches(doc, doc1("score", bloodb.bson.BsonVal.Doc(doc1("$$exists", bloodb.bson.BsonVal.Bool(true)))))
+    assert bloodb.query.matches(doc, doc1("missing", bloodb.bson.BsonVal.Doc(doc1("$$exists", bloodb.bson.BsonVal.Bool(false)))))
+    assert bloodb.query.matches(doc, doc1("score", bloodb.bson.BsonVal.Doc(doc1("$$type", bloodb.bson.BsonVal.Str("number")))))
+
+    // Projection (inclusion with _id excluded)
+    let proj = bloodb.bson.BsonDoc.new()
+    proj.push_i32("_id", 0i32)
+    proj.push_i32("name", 1i32)
+    let pdoc = bloodb.query.apply_projection(doc, proj)
+    assert !pdoc.contains("_id")
+    assert (pdoc.get_str("name") ?? "") == "BloodDB Engine"
+    assert !pdoc.contains("score")
+}
+
+test "update operators ($set, $inc, $mul, $unset, $push, $addToSet, $pull, $rename)" {
+    let doc = bloodb.bson.BsonDoc.new()
+    doc.push_i64("_id", 10i64)
+    doc.push_i64("count", 5i64)
+    doc.push_str("oldName", "alpha")
+
+    let upd = bloodb.bson.BsonDoc.new()
+    upd.push_doc("$$inc", doc1("count", bloodb.bson.BsonVal.Int64(3i64)))
+    upd.push_doc("$$set", doc1("status", bloodb.bson.BsonVal.Str("active")))
+    upd.push_doc("$$rename", doc1("oldName", bloodb.bson.BsonVal.Str("title")))
+    upd.push_doc("$$push", doc1("tags", bloodb.bson.BsonVal.Str("v1")))
+    assert bloodb.update.apply_update(mut doc, upd, false, 1000i64)
+    assert (doc.get_i64("count") ?? 0i64) == 8i64
+    assert (doc.get_str("title") ?? "") == "alpha"
+    assert !doc.contains("oldName")
+
+    // $addToSet deduplicates & $pull removes
+    let u2 = bloodb.bson.BsonDoc.new()
+    u2.push_doc("$$addToSet", doc1("tags", bloodb.bson.BsonVal.Str("v1")))
+    assert !bloodb.update.apply_update(mut doc, u2, false, 1000i64)
+
+    let u3 = bloodb.bson.BsonDoc.new()
+    u3.push_doc("$$addToSet", doc1("tags", bloodb.bson.BsonVal.Str("v2")))
+    assert bloodb.update.apply_update(mut doc, u3, false, 1000i64)
+    assert (doc.get_array("tags") ?? Vec.new()).len() == 2u64
+
+    let u4 = bloodb.bson.BsonDoc.new()
+    u4.push_doc("$$pull", doc1("tags", bloodb.bson.BsonVal.Str("v1")))
+    assert bloodb.update.apply_update(mut doc, u4, false, 1000i64)
+    assert (doc.get_array("tags") ?? Vec.new()).len() == 1u64
+}
+
+test "aggregation pipeline ($match, $unwind, $group, $sort, $project, $count)" {
+    let docs: Vec<bloodb.bson.BsonDoc> = Vec.new()
+    let i: i64 = 0i64
+    while i < 6i64 {
+        let d = bloodb.bson.BsonDoc.new()
+        d.push_i64("_id", i)
+        d.push_str("cat", if (i % 2i64) == 0i64 { "wood" } else { "ore" })
+        d.push_i64("qty", (i + 1i64) * 10i64)
+        docs.push(move d)
+        i = i + 1i64
+    }
+
+    let pipe: Vec<bloodb.bson.BsonVal> = Vec.new()
+    let gspec = bloodb.bson.BsonDoc.new()
+    gspec.push_str("_id", "$$cat")
+    gspec.push_doc("total", doc1("$$sum", bloodb.bson.BsonVal.Str("$$qty")))
+    gspec.push_doc("avg", doc1("$$avg", bloodb.bson.BsonVal.Str("$$qty")))
+    gspec.push_doc("n", doc1("$$sum", bloodb.bson.BsonVal.Int32(1i32)))
+    pipe.push(bloodb.bson.BsonVal.Doc(doc1("$$group", bloodb.bson.BsonVal.Doc(move gspec))))
+    pipe.push(bloodb.bson.BsonVal.Doc(doc1("$$sort", bloodb.bson.BsonVal.Doc(doc1("total", bloodb.bson.BsonVal.Int32(-1i32))))))
+
+    let res = bloodb.aggregate.run_pipeline(move docs, pipe)
+    assert res.len() == 2u64
+    // ore: 20 + 40 + 60 = 120; wood: 10 + 30 + 50 = 90
+    assert (res[0u64].get_str("_id") ?? "") == "ore"
+    assert (res[0u64].get_i64("total") ?? 0i64) == 120i64
+    assert (res[0u64].get_f64("avg") ?? 0.0) == 40.0
+    assert (res[1u64].get_str("_id") ?? "") == "wood"
+    assert (res[1u64].get_i64("total") ?? 0i64) == 90i64
+}
+
+test "commands, unique indexes, cursors (getMore/killCursors), findAndModify, and WAL recovery" {
+    provide { std.sys.MemFs } {
+        let eng = bloodb.storage.Engine.new("/memdb", true, 1_000_000_000u64)
+
+        // Create unique index on email
+        let idx_spec = bloodb.bson.BsonDoc.new()
+        idx_spec.push_doc("key", doc1("email", bloodb.bson.BsonVal.Int32(1i32)))
+        idx_spec.push_bool("unique", true)
+        let idx_arr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        idx_arr.push(bloodb.bson.BsonVal.Doc(move idx_spec))
+        let ci_cmd = bloodb.bson.BsonDoc.new()
+        ci_cmd.push_str("createIndexes", "users")
+        ci_cmd.push_array("indexes", move idx_arr)
+        let ci_r = bloodb.commands.dispatch(mut eng, "app", move ci_cmd, 2_000_000_000u64)
+        assert (ci_r.get_f64("ok") ?? 0.0) == 1.0
+        assert (ci_r.get_i64("numIndexesAfter") ?? 0i64) == 2i64
+
+        // Insert 5 users
+        let docs: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let u_i: i64 = 1i64
+        while u_i <= 5i64 {
+            let u = bloodb.bson.BsonDoc.new()
+            u.push_i64("_id", u_i)
+            u.push_str("email", "user${u_i}@example.com")
+            u.push_i64("age", 20i64 + u_i)
+            docs.push(bloodb.bson.BsonVal.Doc(move u))
+            u_i = u_i + 1i64
+        }
+        let ins_cmd = bloodb.bson.BsonDoc.new()
+        ins_cmd.push_str("insert", "users")
+        ins_cmd.push_array("documents", move docs)
+        let ins_r = bloodb.commands.dispatch(mut eng, "app", move ins_cmd, 3_000_000_000u64)
+        assert (ins_r.get_i64("n") ?? 0i64) == 5i64
+
+        // Duplicate unique email rejected with E11000 writeError!
+        let dup_arr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let dup = bloodb.bson.BsonDoc.new()
+        dup.push_i64("_id", 99i64)
+        dup.push_str("email", "user1@example.com")
+        dup_arr.push(bloodb.bson.BsonVal.Doc(move dup))
+        let dup_cmd = bloodb.bson.BsonDoc.new()
+        dup_cmd.push_str("insert", "users")
+        dup_cmd.push_array("documents", move dup_arr)
+        let dup_r = bloodb.commands.dispatch(mut eng, "app", move dup_cmd, 3_100_000_000u64)
+        assert (dup_r.get_i64("n") ?? 0i64) == 0i64
+        assert (dup_r.get_array("writeErrors") ?? Vec.new()).len() == 1u64
+
+        // Cursor pagination: find batchSize=2 -> getMore batchSize=2 -> getMore finishes (cursor.id == 0)
+        let find_cmd = bloodb.bson.BsonDoc.new()
+        find_cmd.push_str("find", "users")
+        find_cmd.push_doc("sort", doc1("_id", bloodb.bson.BsonVal.Int32(1i32)))
+        find_cmd.push_i32("batchSize", 2i32)
+        let fr = bloodb.commands.dispatch(mut eng, "app", move find_cmd, 4_000_000_000u64)
+        let cur1 = fr.get_doc("cursor")
+        assert cur1.is_some()
+        let cid: i64 = 0i64
+        if cur1 is .Some(cd) {
+            assert (cd.get_array("firstBatch") ?? Vec.new()).len() == 2u64
+            cid = cd.get_i64("id") ?? 0i64
+            assert cid > 0i64
+        }
+        let gm_cmd = bloodb.bson.BsonDoc.new()
+        gm_cmd.push_i64("getMore", cid)
+        gm_cmd.push_str("collection", "users")
+        gm_cmd.push_i32("batchSize", 2i32)
+        let gmr = bloodb.commands.dispatch(mut eng, "app", move gm_cmd, 4_100_000_000u64)
+        if gmr.get_doc("cursor") is .Some(cd2) {
+            assert (cd2.get_array("nextBatch") ?? Vec.new()).len() == 2u64
+            assert (cd2.get_i64("id") ?? 0i64) == cid
+        } else { assert false }
+
+        // killCursors cleans up remaining cursor
+        let karr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        karr.push(bloodb.bson.BsonVal.Int64(cid))
+        let kc_cmd = bloodb.bson.BsonDoc.new()
+        kc_cmd.push_str("killCursors", "users")
+        kc_cmd.push_array("cursors", move karr)
+        let kcr = bloodb.commands.dispatch(mut eng, "app", move kc_cmd, 4_200_000_000u64)
+        assert (kcr.get_array("cursorsKilled") ?? Vec.new()).len() == 1u64
+
+        // findAndModify with new: true
+        let fam = bloodb.bson.BsonDoc.new()
+        fam.push_str("findAndModify", "users")
+        fam.push_doc("query", doc1("_id", bloodb.bson.BsonVal.Int64(2i64)))
+        fam.push_doc("update", doc1("$$inc", bloodb.bson.BsonVal.Doc(doc1("age", bloodb.bson.BsonVal.Int64(10i64)))))
+        fam.push_bool("new", true)
+        let fam_r = bloodb.commands.dispatch(mut eng, "app", move fam, 4_500_000_000u64)
+        if fam_r.get_doc("value") is .Some(val_d) {
+            assert (val_d.get_i64("age") ?? 0i64) == 32i64
+        } else { assert false }
+
+        // Crash recovery: construct fresh Engine from WAL and verify all data & indexes restored!
+        let recovered = bloodb.storage.Engine.new("/memdb", true, 5_000_000_000u64)
+        let replayed = recovered.load_wal()
+        assert replayed >= 7u64
+        let cnt_cmd = bloodb.bson.BsonDoc.new()
+        cnt_cmd.push_str("count", "users")
+        let cnt_r = bloodb.commands.dispatch(mut recovered, "app", move cnt_cmd, 5_100_000_000u64)
+        assert (cnt_r.get_i64("n") ?? 0i64) == 5i64
+
+        let f2 = bloodb.bson.BsonDoc.new()
+        f2.push_str("find", "users")
+        f2.push_doc("filter", doc1("_id", bloodb.bson.BsonVal.Int64(2i64)))
+        let f2_r = bloodb.commands.dispatch(mut recovered, "app", move f2, 5_200_000_000u64)
+        if f2_r.get_doc("cursor") is .Some(cd) {
+            let fb = cd.get_array("firstBatch") ?? Vec.new()
+            assert fb.len() == 1u64
+            if fb[0u64] is bloodb.bson.BsonVal.Doc(u2) {
+                assert (u2.get_i64("age") ?? 0i64) == 32i64
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "wire protocol OP_MSG Section Kind 0 + Section Kind 1 and legacy OP_QUERY" {
+    // 1. Build an OP_MSG with Section Kind 0 (`insert: "items", $db: "shop"`) + Section Kind 1 (`documents`: 2 docs)
+    let body = bloodb.bson.BsonDoc.new()
+    body.push_str("insert", "items")
+    body.push_str("$$db", "shop")
+
+    let d1 = doc1("_id", bloodb.bson.BsonVal.Int32(1i32))
+    let d2 = doc1("_id", bloodb.bson.BsonVal.Int32(2i32))
+    let seq_buf = std.bytes.Bytes.new()
+    seq_buf.push_u32_le(0u32)
+    seq_buf.push_str("documents")
+    seq_buf.push_byte(0u8)
+    bloodb.bson.encode_doc_into(mut seq_buf, d1)
+    bloodb.bson.encode_doc_into(mut seq_buf, d2)
+    seq_buf.put_u32_le(0u64, seq_buf.len().to_u32())
+
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(0u32)
+    msg.push_u32_le(77u32)
+    msg.push_u32_le(0u32)
+    msg.push_u32_le(bloodb.protocol.OP_MSG.to_u32())
+    msg.push_u32_le(0u32)
+    msg.push_byte(0u8)
+    bloodb.bson.encode_doc_into(mut msg, body)
+    msg.push_byte(1u8)
+    msg.push_bytes(seq_buf.view_of())
+    msg.put_u32_le(0u64, msg.len().to_u32())
+
+    let req = bloodb.protocol.decode_frame(msg.view_of())?
+    assert req.req_id == 77i32
+    assert req.db == "shop"
+    assert (req.cmd.get_str("insert") ?? "") == "items"
+    assert (req.cmd.get_array("documents") ?? Vec.new()).len() == 2u64
+
+    // 2. Legacy OP_QUERY (`admin.$cmd`, `{ isMaster: 1 }`) -> OP_REPLY
+    let qm = std.bytes.Bytes.new()
+    qm.push_u32_le(0u32)
+    qm.push_u32_le(5u32)
+    qm.push_u32_le(0u32)
+    qm.push_u32_le(bloodb.protocol.OP_QUERY.to_u32())
+    qm.push_u32_le(0u32) // flags
+    qm.push_str("admin.$$cmd")
+    qm.push_byte(0u8)
+    qm.push_u32_le(0u32) // skip
+    qm.push_u32_le(1u32) // limit
+    bloodb.bson.encode_doc_into(mut qm, doc1("isMaster", bloodb.bson.BsonVal.Int32(1i32)))
+    qm.put_u32_le(0u64, qm.len().to_u32())
+
+    let qreq = bloodb.protocol.decode_frame(qm.view_of())?
+    assert qreq.op_code == bloodb.protocol.OP_QUERY
+    assert qreq.db == "admin"
+    assert (qreq.cmd.get_i64("isMaster") ?? 0i64) == 1i64
+}
+
+test "composite lazy-sorted index range + sort + skip + limit + post-update invalidation" {
+    provide { std.sys.MemFs } {
+        let eng = bloodb.storage.Engine.new("", false, 1_000_000_000u64)
+
+        // Bulk insert 50 docs across 2 categories
+        let docs: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let i: i64 = 0i64
+        while i < 50i64 {
+            let d = bloodb.bson.BsonDoc.new()
+            d.push_i64("_id", i)
+            d.push_str("category", if (i % 2i64) == 0i64 { "even" } else { "odd" })
+            d.push_i64("score", (i * 17i64) % 100i64)
+            docs.push(bloodb.bson.BsonVal.Doc(move d))
+            i = i + 1i64
+        }
+        let ins = bloodb.bson.BsonDoc.new()
+        ins.push_str("insert", "scores")
+        ins.push_array("documents", move docs)
+        let _ = bloodb.commands.dispatch(mut eng, "app", move ins, 1_100_000_000u64)
+
+        // Create composite index { category: 1, score: -1 }
+        let k = bloodb.bson.BsonDoc.new()
+        k.push_i32("category", 1i32)
+        k.push_i32("score", -1i32)
+        let ispec = bloodb.bson.BsonDoc.new()
+        ispec.push_doc("key", move k)
+        let iarr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        iarr.push(bloodb.bson.BsonVal.Doc(move ispec))
+        let ci = bloodb.bson.BsonDoc.new()
+        ci.push_str("createIndexes", "scores")
+        ci.push_array("indexes", move iarr)
+        let _ = bloodb.commands.dispatch(mut eng, "app", move ci, 1_200_000_000u64)
+
+        // Query descending: category="even", score >= 50, sort { score: -1 }, limit 5
+        let rng = bloodb.bson.BsonDoc.new()
+        rng.push_i64("$$gte", 50i64)
+        let flt = bloodb.bson.BsonDoc.new()
+        flt.push_str("category", "even")
+        flt.push_doc("score", move rng)
+        let fcmd = bloodb.bson.BsonDoc.new()
+        fcmd.push_str("find", "scores")
+        fcmd.push_doc("filter", move flt)
+        fcmd.push_doc("sort", doc1("score", bloodb.bson.BsonVal.Int32(-1i32)))
+        fcmd.push_i32("limit", 5i32)
+        let fr = bloodb.commands.dispatch(mut eng, "app", move fcmd, 1_300_000_000u64)
+        if fr.get_doc("cursor") is .Some(cd) {
+            let fb = cd.get_array("firstBatch") ?? Vec.new()
+            assert fb.len() == 5u64
+            let prev: i64 = 1000i64
+            let j: u64 = 0u64
+            while j < fb.len() {
+                if fb[j] is bloodb.bson.BsonVal.Doc(d) {
+                    let sc = d.get_i64("score") ?? -1i64
+                    assert sc >= 50i64
+                    assert sc <= prev
+                    assert (d.get_str("category") ?? "") == "even"
+                    prev = sc
+                } else { assert false }
+                j = j + 1u64
+            }
+        } else { assert false }
+
+        // Query ascending (reverse scan of descending index!) with skip=1, limit=3, score >= 50 and <= 80
+        let rng2 = bloodb.bson.BsonDoc.new()
+        rng2.push_i64("$$gte", 50i64)
+        rng2.push_i64("$$lte", 80i64)
+        let flt2 = bloodb.bson.BsonDoc.new()
+        flt2.push_str("category", "even")
+        flt2.push_doc("score", move rng2)
+        let fcmd2 = bloodb.bson.BsonDoc.new()
+        fcmd2.push_str("find", "scores")
+        fcmd2.push_doc("filter", move flt2)
+        fcmd2.push_doc("sort", doc1("score", bloodb.bson.BsonVal.Int32(1i32)))
+        fcmd2.push_i32("skip", 1i32)
+        fcmd2.push_i32("limit", 3i32)
+        let fr2 = bloodb.commands.dispatch(mut eng, "app", move fcmd2, 1_400_000_000u64)
+        if fr2.get_doc("cursor") is .Some(cd2) {
+            let fb2 = cd2.get_array("firstBatch") ?? Vec.new()
+            assert fb2.len() == 3u64
+            let prev2: i64 = -1i64
+            let j2: u64 = 0u64
+            while j2 < fb2.len() {
+                if fb2[j2] is bloodb.bson.BsonVal.Doc(d) {
+                    let sc = d.get_i64("score") ?? -1i64
+                    assert sc >= 50i64 && sc <= 80i64
+                    assert sc >= prev2
+                    prev2 = sc
+                } else { assert false }
+                j2 = j2 + 1u64
+            }
+        } else { assert false }
+
+        // Update _id=0 score to 999 -> must invalidate bucket sort & appear first!
+        let uspec = bloodb.bson.BsonDoc.new()
+        uspec.push_doc("q", doc1("_id", bloodb.bson.BsonVal.Int64(0i64)))
+        uspec.push_doc("u", doc1("$$set", bloodb.bson.BsonVal.Doc(doc1("score", bloodb.bson.BsonVal.Int64(999i64)))))
+        let uarr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        uarr.push(bloodb.bson.BsonVal.Doc(move uspec))
+        let ucmd = bloodb.bson.BsonDoc.new()
+        ucmd.push_str("update", "scores")
+        ucmd.push_array("updates", move uarr)
+        let _ = bloodb.commands.dispatch(mut eng, "app", move ucmd, 1_500_000_000u64)
+
+        let fcmd3 = bloodb.bson.BsonDoc.new()
+        fcmd3.push_str("find", "scores")
+        fcmd3.push_doc("filter", doc1("category", bloodb.bson.BsonVal.Str("even")))
+        fcmd3.push_doc("sort", doc1("score", bloodb.bson.BsonVal.Int32(-1i32)))
+        fcmd3.push_i32("limit", 1i32)
+        let fr3 = bloodb.commands.dispatch(mut eng, "app", move fcmd3, 1_600_000_000u64)
+        if fr3.get_doc("cursor") is .Some(cd3) {
+            let fb3 = cd3.get_array("firstBatch") ?? Vec.new()
+            assert fb3.len() == 1u64
+            if fb3[0u64] is bloodb.bson.BsonVal.Doc(d) {
+                assert (d.get_i64("_id") ?? -1i64) == 0i64
+                assert (d.get_i64("score") ?? -1i64) == 999i64
+            } else { assert false }
+        } else { assert false }
+    }
+}

@@ -1,0 +1,246 @@
+namespace bloodb.update
+
+pub fn is_update_operator_doc(upd: bloodb.bson.BsonDoc) -> bool {
+    if upd.fields.is_empty() { return false }
+    upd.fields[0u64].key.starts_with("$$")
+}
+
+priv fn add_numeric(cur_opt: Option<bloodb.bson.BsonVal>, delta: bloodb.bson.BsonVal) -> bloodb.bson.BsonVal {
+    let cur = cur_opt ?? bloodb.bson.BsonVal.Int64(0i64)
+    match (cur, delta) {
+        (bloodb.bson.BsonVal.Int32(a), bloodb.bson.BsonVal.Int32(b)) => bloodb.bson.BsonVal.Int32(a + b),
+        (bloodb.bson.BsonVal.Int64(a), bloodb.bson.BsonVal.Int64(b)) => bloodb.bson.BsonVal.Int64(a + b),
+        (bloodb.bson.BsonVal.Int64(a), bloodb.bson.BsonVal.Int32(b)) => bloodb.bson.BsonVal.Int64(a + b.to_i64()),
+        (bloodb.bson.BsonVal.Int32(a), bloodb.bson.BsonVal.Int64(b)) => bloodb.bson.BsonVal.Int64(a.to_i64() + b),
+        (a, b) => {
+            let af = bloodb.bson.as_f64(a) ?? 0.0
+            let bf = bloodb.bson.as_f64(b) ?? 0.0
+            bloodb.bson.BsonVal.Double(af + bf)
+        }
+    }
+}
+
+priv fn mul_numeric(cur_opt: Option<bloodb.bson.BsonVal>, factor: bloodb.bson.BsonVal) -> bloodb.bson.BsonVal {
+    let cur = cur_opt ?? bloodb.bson.BsonVal.Int64(0i64)
+    match (cur, factor) {
+        (bloodb.bson.BsonVal.Int32(a), bloodb.bson.BsonVal.Int32(b)) => bloodb.bson.BsonVal.Int32(a * b),
+        (bloodb.bson.BsonVal.Int64(a), bloodb.bson.BsonVal.Int64(b)) => bloodb.bson.BsonVal.Int64(a * b),
+        (bloodb.bson.BsonVal.Int64(a), bloodb.bson.BsonVal.Int32(b)) => bloodb.bson.BsonVal.Int64(a * b.to_i64()),
+        (bloodb.bson.BsonVal.Int32(a), bloodb.bson.BsonVal.Int64(b)) => bloodb.bson.BsonVal.Int64(a.to_i64() * b),
+        (a, b) => {
+            let af = bloodb.bson.as_f64(a) ?? 0.0
+            let bf = bloodb.bson.as_f64(b) ?? 0.0
+            bloodb.bson.BsonVal.Double(af * bf)
+        }
+    }
+}
+
+// Applies either update operators ($set, $inc, $unset, $mul, $min, $max, $rename, $push, $addToSet, $pop, $pull, $setOnInsert, $currentDate)
+// or full-document replacement (preserving _id). Returns true if document was modified.
+pub fn apply_update(mut doc: bloodb.bson.BsonDoc, upd: bloodb.bson.BsonDoc, is_insert: bool, now_ms: i64) -> bool {
+    if !is_update_operator_doc(upd) {
+        // Replacement document: preserve original _id
+        let orig_id = doc.get("_id")
+        let next = upd.clone()
+        if !next.contains("_id") {
+            if orig_id is .Some(idv) {
+                next.set("_id", move idv)
+            }
+        }
+        doc = next
+        return true
+    }
+
+    let modified = false
+    let i: u64 = 0u64
+    while i < upd.fields.len() {
+        let op = upd.fields[i].key
+        if upd.fields[i].val is bloodb.bson.BsonVal.Doc(spec) {
+            let j: u64 = 0u64
+            while j < spec.fields.len() {
+                let fpath = spec.fields[j].key
+                let fval = spec.fields[j].val.clone()
+
+                if op == "$$set" {
+                    let prev = bloodb.bson.get_path(doc, fpath)
+                    let same = match prev {
+                        .Some(pv) => bloodb.bson.bson_eq(pv, fval),
+                        .None => false,
+                    }
+                    if !same {
+                        bloodb.bson.set_path(mut doc, fpath, move fval)
+                        modified = true
+                    }
+                } else if op == "$$setOnInsert" {
+                    if is_insert {
+                        bloodb.bson.set_path(mut doc, fpath, move fval)
+                        modified = true
+                    }
+                } else if op == "$$unset" {
+                    if bloodb.bson.unset_path(mut doc, fpath) {
+                        modified = true
+                    }
+                } else if op == "$$inc" {
+                    let prev = bloodb.bson.get_path(doc, fpath)
+                    let next_v = add_numeric(prev, fval)
+                    bloodb.bson.set_path(mut doc, fpath, move next_v)
+                    modified = true
+                } else if op == "$$mul" {
+                    let prev = bloodb.bson.get_path(doc, fpath)
+                    let next_v = mul_numeric(prev, fval)
+                    bloodb.bson.set_path(mut doc, fpath, move next_v)
+                    modified = true
+                } else if op == "$$min" {
+                    let prev = bloodb.bson.get_path(doc, fpath)
+                    let do_set = match prev {
+                        .Some(pv) => bloodb.bson.bson_cmp(fval, pv) < 0i32,
+                        .None => true,
+                    }
+                    if do_set {
+                        bloodb.bson.set_path(mut doc, fpath, move fval)
+                        modified = true
+                    }
+                } else if op == "$$max" {
+                    let prev = bloodb.bson.get_path(doc, fpath)
+                    let do_set = match prev {
+                        .Some(pv) => bloodb.bson.bson_cmp(fval, pv) > 0i32,
+                        .None => true,
+                    }
+                    if do_set {
+                        bloodb.bson.set_path(mut doc, fpath, move fval)
+                        modified = true
+                    }
+                } else if op == "$$rename" {
+                    if fval is bloodb.bson.BsonVal.Str(new_name) {
+                        if bloodb.bson.get_path(doc, fpath) is .Some(old_v) {
+                            let _ = bloodb.bson.unset_path(mut doc, fpath)
+                            bloodb.bson.set_path(mut doc, new_name, move old_v)
+                            modified = true
+                        }
+                    }
+                } else if op == "$$currentDate" {
+                    bloodb.bson.set_path(mut doc, fpath, bloodb.bson.BsonVal.UtcDatetime(now_ms))
+                    modified = true
+                } else if op == "$$push" {
+                    let arr = match bloodb.bson.get_path(doc, fpath) {
+                        .Some(bloodb.bson.BsonVal.Array(a)) => a,
+                        _ => Vec.new(),
+                    }
+                    if fval is bloodb.bson.BsonVal.Doc(pd) {
+                        if pd.get_array("$$each") is .Some(each_items) {
+                            let k: u64 = 0u64
+                            while k < each_items.len() {
+                                arr.push(each_items[k].clone())
+                                k = k + 1u64
+                            }
+                        } else {
+                            arr.push(bloodb.bson.BsonVal.Doc(pd.clone()))
+                        }
+                    } else {
+                        arr.push(move fval)
+                    }
+                    bloodb.bson.set_path(mut doc, fpath, bloodb.bson.BsonVal.Array(move arr))
+                    modified = true
+                } else if op == "$$addToSet" {
+                    let arr = match bloodb.bson.get_path(doc, fpath) {
+                        .Some(bloodb.bson.BsonVal.Array(a)) => a,
+                        _ => Vec.new(),
+                    }
+                    let to_add: Vec<bloodb.bson.BsonVal> = Vec.new()
+                    if fval is bloodb.bson.BsonVal.Doc(pd) {
+                        if pd.get_array("$$each") is .Some(each_items) {
+                            to_add = each_items
+                        } else {
+                            to_add.push(bloodb.bson.BsonVal.Doc(pd.clone()))
+                        }
+                    } else {
+                        to_add.push(move fval)
+                    }
+                    let k: u64 = 0u64
+                    while k < to_add.len() {
+                        let cand = to_add[k].clone()
+                        let exists = false
+                        let m: u64 = 0u64
+                        while m < arr.len() {
+                            if bloodb.bson.bson_eq(arr[m], cand) { exists = true; break }
+                            m = m + 1u64
+                        }
+                        if !exists {
+                            arr.push(move cand)
+                            modified = true
+                        }
+                        k = k + 1u64
+                    }
+                    bloodb.bson.set_path(mut doc, fpath, bloodb.bson.BsonVal.Array(move arr))
+                } else if op == "$$pop" {
+                    if bloodb.bson.get_path(doc, fpath) is .Some(bloodb.bson.BsonVal.Array(arr)) {
+                        if !arr.is_empty() {
+                            let dir = match fval {
+                                bloodb.bson.BsonVal.Int32(n) => n,
+                                bloodb.bson.BsonVal.Int64(n) => n.to_i32(),
+                                _ => 1i32,
+                            }
+                            if dir < 0i32 {
+                                let _ = try { let _ = arr.remove(0u64)? } catch { std.NotFound { .. } => () }
+                            } else {
+                                let _ = try { arr.pop()? } catch { _ => bloodb.bson.BsonVal.Null }
+                            }
+                            bloodb.bson.set_path(mut doc, fpath, bloodb.bson.BsonVal.Array(move arr))
+                            modified = true
+                        }
+                    }
+                } else if op == "$$pull" {
+                    if bloodb.bson.get_path(doc, fpath) is .Some(bloodb.bson.BsonVal.Array(arr)) {
+                        let kept: Vec<bloodb.bson.BsonVal> = Vec.new()
+                        let k: u64 = 0u64
+                        while k < arr.len() {
+                            let elem = arr[k].clone()
+                            let should_drop = match fval {
+                                bloodb.bson.BsonVal.Doc(sub) => {
+                                    if elem is bloodb.bson.BsonVal.Doc(ed) {
+                                        bloodb.query.matches(ed, sub)
+                                    } else {
+                                        bloodb.bson.bson_eq(elem, bloodb.bson.BsonVal.Doc(sub.clone()))
+                                    }
+                                }
+                                other => bloodb.bson.bson_eq(elem, other),
+                            }
+                            if should_drop {
+                                modified = true
+                            } else {
+                                kept.push(move elem)
+                            }
+                            k = k + 1u64
+                        }
+                        bloodb.bson.set_path(mut doc, fpath, bloodb.bson.BsonVal.Array(move kept))
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    modified
+}
+
+// Seeds a base document for upsert from equality predicates in `filter`
+pub fn seed_upsert_doc(filter: bloodb.bson.BsonDoc) -> bloodb.bson.BsonDoc {
+    let base = bloodb.bson.BsonDoc.new()
+    let i: u64 = 0u64
+    while i < filter.fields.len() {
+        let k = filter.fields[i].key
+        let v = filter.fields[i].val.clone()
+        if !k.starts_with("$$") {
+            let is_op = match v {
+                bloodb.bson.BsonVal.Doc(sub) => !sub.fields.is_empty() && sub.fields[0u64].key.starts_with("$$"),
+                bloodb.bson.BsonVal.Regex { .. } => true,
+                _ => false,
+            }
+            if !is_op {
+                bloodb.bson.set_path(mut base, k, move v)
+            }
+        }
+        i = i + 1u64
+    }
+    base
+}

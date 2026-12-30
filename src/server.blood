@@ -1,0 +1,153 @@
+namespace bloodb.server
+
+priv fn log_line(quiet: bool, msg: str) needs { std.sys.Stdio } {
+    if quiet { return }
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net } {
+    while buf.len() < want {
+        let need = want - buf.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, need)?
+        } catch {
+            _ => return false
+        }
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+pub fn handle_connection(
+    move fd: std.os.Fd,
+    move shared_eng: std.sync.Shared<std.sync.Mutex<bloodb.storage.Engine>>,
+    conn_id: i32
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex(move shared_eng)
+
+    let resp_seq: i32 = conn_id * 100_000i32 + 1i32
+    let frame = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        frame.clear()
+        if !read_exact(fd, mut frame, 4u64) { return }
+        let msg_len_i = try { bloodb.bson.read_i32_le(frame.view_of(), 0u64)? } catch { _ => return }
+        if msg_len_i < 16i32 || msg_len_i > 48_000_000i32 { return }
+        if !read_exact(fd, mut frame, msg_len_i.to_u64()) { return }
+
+        let req_opt: Option<bloodb.protocol.WireRequest> = try {
+            .Some(bloodb.protocol.decode_frame(frame.view_of())?)
+        } catch {
+            _ => .None
+        }
+        let req = match req_opt {
+            .Some(r) => r,
+            .None => return,
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let req_id = req.req_id
+        let op_code = req.op_code
+        let more_to_come = req.more_to_come
+        let reply_doc = std.sync.Shared.with_mutex(shared_eng) { mut eng =>
+            bloodb.commands.dispatch(mut eng, req.db, move req.cmd, now_ns)
+        }
+
+        if !more_to_come {
+            let wire = if op_code == bloodb.protocol.OP_QUERY {
+                bloodb.protocol.encode_op_reply(resp_seq, req_id, reply_doc)
+            } else {
+                bloodb.protocol.encode_op_msg_reply(resp_seq, req_id, reply_doc)
+            }
+            resp_seq = resp_seq + 1i32
+            let sent = try {
+                std.sys.Net.send(fd, wire.view_of())?
+                true
+            } catch {
+                _ => false
+            }
+            if !sent { return }
+        }
+    }
+}
+
+pub struct ServerConfig {
+    bind: str,
+    port: u16,
+    dbpath: str,
+    in_memory: bool,
+    quiet: bool,
+}
+
+pub fn serve(cfg: ServerConfig) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let addr = try {
+        if cfg.bind == "localhost" {
+            std.sys.SocketAddr.localhost(cfg.port)
+        } else {
+            std.sys.SocketAddr.parse_ip(cfg.bind, cfg.port)?
+        }
+    } catch {
+        std.Malformed { .. } => {
+            log_line(false, "bloodb: invalid bind IP address: ${cfg.bind}")
+            return 2u8
+        }
+    }
+
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        e => {
+            log_line(false, "bloodb: failed to bind ${cfg.bind}:${cfg.port}: $e")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+    let eng = bloodb.storage.Engine.new(cfg.dbpath, !cfg.in_memory, std.sys.Clock.now())
+    let replayed = eng.load_wal()
+
+    log_line(cfg.quiet, "bloodb 0.1.0 (MongoDB Wire Protocol v21 / OP_MSG + OP_QUERY)")
+    if cfg.in_memory {
+        log_line(cfg.quiet, "  storage: in-memory")
+    } else {
+        log_line(cfg.quiet, "  storage: ${cfg.dbpath}/wal.bldb (recovered ${replayed} WAL ops)")
+    }
+    log_line(cfg.quiet, "  listening on mongodb://${cfg.bind}:${actual_port}/")
+
+    let shared_eng = std.sync.Shared.new_mutex(move eng)
+    defer std.sync.Shared.release_mutex(move shared_eng)
+
+    // Worker pool of concurrent acceptors so multiple TCP clients run in parallel without capturing linear Fds across fork!
+    let workers: u64 = 16u64
+    let worker_ids: Vec<u64> = Vec.with_capacity(workers)
+    let wi: u64 = 0u64
+    while wi < workers {
+        worker_ids.push(wi)
+        wi = wi + 1u64
+    }
+    let _ = std.tasks.par_map(worker_ids) { wid =>
+        let seq: i32 = (wid.to_i32() + 1i32) * 1000i32
+        while true {
+            let cfd_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                _ => .None
+            }
+            match move cfd_opt {
+                .Some(cfd) => {
+                    let s_clone = shared_eng.share()
+                    handle_connection(move cfd, move s_clone, seq)
+                    seq = seq + 1i32
+                }
+                .None => break,
+            }
+        }
+        0u64
+    }
+    0u8
+}

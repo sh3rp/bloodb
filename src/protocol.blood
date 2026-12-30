@@ -1,0 +1,143 @@
+namespace bloodb.protocol
+
+pub const OP_REPLY: i32 = 1i32
+pub const OP_QUERY: i32 = 2004i32
+pub const OP_MSG: i32   = 2013i32
+
+@derive(Eq, Show)
+pub struct WireError {
+    msg: str,
+}
+
+pub struct WireRequest {
+    req_id: i32,
+    op_code: i32,
+    db: str,
+    cmd: bloodb.bson.BsonDoc,
+    more_to_come: bool,
+}
+
+priv fn read_cstr(bs: [u8], mut off: u64, limit: u64) -> str fails { WireError } {
+    let start = off
+    while off < limit && bs[off] != 0u8 {
+        off = off + 1u64
+    }
+    if off >= limit { fail WireError { msg: "unterminated cstring in wire frame" } }
+    let end = off
+    off = off + 1u64
+    try { std.text.from_utf8_slice(bs[start..end])? } catch { std.Malformed { .. } => fail WireError { msg: "invalid UTF-8 in wire cstring" } }
+}
+
+pub fn decode_frame(frame: [u8]) -> WireRequest fails { WireError } {
+    if frame.len() < 16u64 {
+        fail WireError { msg: "wire frame shorter than 16-byte header" }
+    }
+    let req_id = try { bloodb.bson.read_i32_le(frame, 4u64)? } catch { bloodb.bson.BsonError { msg } => fail WireError { msg: msg } }
+    let op_code = try { bloodb.bson.read_i32_le(frame, 12u64)? } catch { bloodb.bson.BsonError { msg } => fail WireError { msg: msg } }
+
+    if op_code == OP_MSG {
+        if frame.len() < 26u64 { fail WireError { msg: "OP_MSG frame too short" } }
+        let flags = try { bloodb.bson.read_u32_le(frame, 16u64)? } catch { bloodb.bson.BsonError { msg } => fail WireError { msg: msg } }
+        let has_checksum = (flags & 1u32) != 0u32
+        let more_to_come = (flags & 2u32) != 0u32
+        let end = if has_checksum && frame.len() >= 24u64 { frame.len() - 4u64 } else { frame.len() }
+
+        let body = bloodb.bson.BsonDoc.new()
+        let off: u64 = 20u64
+        while off < end {
+            let kind = frame[off]
+            off = off + 1u64
+            if kind == 0u8 {
+                let (doc, next_off) = try { bloodb.bson.decode_doc_at(frame, off)? } catch {
+                    bloodb.bson.BsonError { msg } => fail WireError { msg: "OP_MSG section 0 decode failed: ${msg}" }
+                }
+                off = next_off
+                // Move first section 0 directly without cloning (e.g. bulk insert documents array!)
+                if body.fields.is_empty() {
+                    body = move doc
+                } else {
+                    for f in move doc.fields {
+                        body.set(f.key, move f.val)
+                    }
+                }
+            } else if kind == 1u8 {
+                // Section Kind 1: Document Sequence (used by official drivers for insert/update/delete batches)
+                let seq_size = try { bloodb.bson.read_i32_le(frame, off)? } catch { bloodb.bson.BsonError { msg } => fail WireError { msg: msg } }
+                if seq_size < 5i32 || off + seq_size.to_u64() > end {
+                    fail WireError { msg: "invalid OP_MSG section 1 size: ${seq_size}" }
+                }
+                let seq_end = off + seq_size.to_u64()
+                off = off + 4u64
+                let ident = read_cstr(frame, mut off, seq_end)?
+                let seq_docs: Vec<bloodb.bson.BsonVal> = Vec.new()
+                while off < seq_end {
+                    let (d, next_off) = try { bloodb.bson.decode_doc_at(frame, off)? } catch {
+                        bloodb.bson.BsonError { msg } => fail WireError { msg: "OP_MSG section 1 doc decode failed: ${msg}" }
+                    }
+                    off = next_off
+                    seq_docs.push(bloodb.bson.BsonVal.Doc(move d))
+                }
+                body.set(ident, bloodb.bson.BsonVal.Array(move seq_docs))
+            } else {
+                fail WireError { msg: "unsupported OP_MSG section kind: ${kind}" }
+            }
+        }
+        let db = body.get_str("$$db") ?? "admin"
+        return WireRequest { req_id: req_id, op_code: op_code, db: db, cmd: body, more_to_come: more_to_come }
+    }
+
+    if op_code == OP_QUERY {
+        // Legacy OP_QUERY handshake (`<db>.$cmd`) used by older drivers / mongosh initial hello
+        if frame.len() < 33u64 { fail WireError { msg: "OP_QUERY frame too short" } }
+        let off: u64 = 20u64 // skip 16-byte header + 4-byte flags
+        let ns = read_cstr(frame, mut off, frame.len())?
+        if off + 8u64 >= frame.len() { fail WireError { msg: "truncated OP_QUERY skip/limit" } }
+        off = off + 8u64 // skip numberToSkip (4) + numberToReturn (4)
+        let (doc, _) = try { bloodb.bson.decode_doc_at(frame, off)? } catch {
+            bloodb.bson.BsonError { msg } => fail WireError { msg: "OP_QUERY doc decode failed: ${msg}" }
+        }
+        let dot_opt: Option<u64> = try { .Some(ns.find(".")?) } catch { _ => .None }
+        let db = match dot_opt {
+            .Some(di) => ns[0u64..di].clone(),
+            .None => "admin",
+        }
+        return WireRequest { req_id: req_id, op_code: op_code, db: db, cmd: doc, more_to_come: false }
+    }
+
+    fail WireError { msg: "unsupported wire opcode: ${op_code}" }
+}
+
+pub fn encode_op_msg_reply(server_req_id: i32, resp_to: i32, doc: bloodb.bson.BsonDoc) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_u32_le(0u32)
+    out.push_u32_le(server_req_id.to_u32())
+    out.push_u32_le(resp_to.to_u32())
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(0u32) // flagBits
+    out.push_byte(0u8)    // Section kind 0
+    bloodb.bson.encode_doc_into(mut out, doc)
+    out.put_u32_le(0u64, out.len().to_u32())
+    out
+}
+
+pub fn encode_op_reply(server_req_id: i32, resp_to: i32, doc: bloodb.bson.BsonDoc) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0u32)
+    out.push_u32_le(server_req_id.to_u32())
+    out.push_u32_le(resp_to.to_u32())
+    out.push_u32_le(OP_REPLY.to_u32())
+    out.push_u32_le(0u32)  // responseFlags
+    out.push_u64_le(0u64)  // cursorID
+    out.push_u32_le(0u32)  // startingFrom
+    out.push_u32_le(1u32)  // numberReturned = 1
+    bloodb.bson.encode_doc_into(mut out, doc)
+    out.put_u32_le(0u64, out.len().to_u32())
+    out
+}
+
+pub fn encode_reply_for(req: WireRequest, server_req_id: i32, doc: bloodb.bson.BsonDoc) -> std.bytes.Bytes {
+    if req.op_code == OP_QUERY {
+        return encode_op_reply(server_req_id, req.req_id, doc)
+    }
+    encode_op_msg_reply(server_req_id, req.req_id, doc)
+}

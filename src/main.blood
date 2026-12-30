@@ -1,0 +1,74 @@
+namespace bloodb.main
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = "bloodb — MongoDB-Compatible Database Server written in Blood\n\n"
+    msg.push("USAGE:\n")
+    msg.push("  bloodb [OPTIONS]\n\n")
+    msg.push("OPTIONS:\n")
+    msg.push("  --bind IP       Bind address (default: 127.0.0.1)\n")
+    msg.push("  --port PORT     TCP listen port (default: 27017)\n")
+    msg.push("  --dbpath DIR    Directory for persistent WAL storage (default: ./data)\n")
+    msg.push("  --memory        Run purely in-memory (no WAL disk writes)\n")
+    msg.push("  --quiet         Suppress startup log messages\n")
+    msg.push("  -h, --help      Show this help message\n\n")
+    msg.push("EXAMPLE:\n")
+    msg.push("  bloodb --port 27017 --dbpath ./data\n")
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cfg = bloodb.server.ServerConfig {
+            bind: "127.0.0.1",
+            port: 27017u16,
+            dbpath: "./data",
+            in_memory: false,
+            quiet: false,
+        }
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" || a == "help" {
+                print_usage()
+                return 0u8
+            } else if a == "--memory" {
+                cfg.in_memory = true
+            } else if a == "--quiet" {
+                cfg.quiet = true
+            } else if a == "--bind" || a == "--port" || a == "--dbpath" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bloodb: missing value for ${a}")
+                    return 2u8
+                }
+                let val = args[i + 1u64]
+                i = i + 1u64
+                if a == "--bind" {
+                    cfg.bind = val.clone()
+                } else if a == "--dbpath" {
+                    cfg.dbpath = val.clone()
+                } else if a == "--port" {
+                    let p = try { std.num.parse_u64(val)? } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("bloodb: invalid port: ${val}")
+                            return 2u8
+                        }
+                    }
+                    if p > 65535u64 {
+                        std.sys.Stdio.eprintln("bloodb: port out of range: ${val}")
+                        return 2u8
+                    }
+                    cfg.port = p.to_u16()
+                }
+            } else {
+                std.sys.Stdio.eprintln("bloodb: unknown argument: ${a}")
+                print_usage()
+                return 2u8
+            }
+            i = i + 1u64
+        }
+
+        bloodb.server.serve(cfg)
+    }
+}

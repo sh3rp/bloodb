@@ -1,0 +1,9 @@
+# Blood compiler cache & binaries
+.blood/
+bin/
+
+# Default local database directory
+data/
+
+# macOS metadata
+.DS_Store

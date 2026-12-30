@@ -1,0 +1,1022 @@
+namespace bloodb.storage
+
+@derive(Eq, Show)
+pub struct DbError {
+    code: i32,
+    code_name: str,
+    errmsg: str,
+}
+
+@derive(Copy)
+pub struct SlotEntry {
+    slot: u64,
+    has_int: bool,
+    int_val: i64,
+}
+
+pub struct IndexBucket {
+    entries: Vec<SlotEntry>,
+    sorted: bool,
+}
+
+pub struct IndexDef {
+    name: str,
+    keys: bloodb.bson.BsonDoc,
+    unique: bool,
+    // Leading key field for O(1) hash bucketing
+    lead_field: str,
+    lead_dir: i32,
+    // Optional 2nd key field for lazy-sorted composite range/sort scans (e.g. { category: 1, score: -1 })
+    second_field: str,
+    second_dir: i32,
+    // O(1) key -> bucket slot in `buckets` (allows ZERO-COPY in-place push/sort!)
+    bucket_index: Map<str, u64>,
+    buckets: Vec<IndexBucket>,
+}
+
+pub struct Collection {
+    name: str,
+    alive_coll: bool,
+    docs: Vec<bloodb.bson.BsonDoc>,
+    alive: Vec<bool>,
+    live_count: u64,
+    // Fast zero-allocation O(1) integer _id -> slot index
+    id_int_index: Map<i64, u64>,
+    // General O(1) canonical _id -> slot index (ObjectId, str, etc.)
+    id_index: Map<str, u64>,
+    // Secondary indexes (includes default `_id_` metadata)
+    indexes: Vec<IndexDef>,
+}
+
+pub struct Database {
+    name: str,
+    alive_db: bool,
+    colls: Vec<Collection>,
+    coll_index: Map<str, u64>,
+}
+
+pub struct CursorEntry {
+    id: i64,
+    ns: str,
+    docs: Vec<bloodb.bson.BsonDoc>,
+    offset: u64,
+}
+
+pub struct Engine {
+    dbs: Vec<Database>,
+    db_index: Map<str, u64>,
+    cursors: Map<i64, CursorEntry>,
+    next_cursor_id: i64,
+    oid_counter: u64,
+    dbpath: str,
+    persist: bool,
+    wal_dir_ready: bool,
+    total_inserts: u64,
+    total_queries: u64,
+    total_updates: u64,
+    total_deletes: u64,
+    total_commands: u64,
+    started_at_ns: u64,
+}
+
+priv fn key_dir_of(v: bloodb.bson.BsonVal) -> i32 {
+    match v {
+        bloodb.bson.BsonVal.Int32(n) => if n < 0i32 { -1i32 } else { 1i32 },
+        bloodb.bson.BsonVal.Int64(n) => if n < 0i64 { -1i32 } else { 1i32 },
+        bloodb.bson.BsonVal.Double(n) => if n < 0.0 { -1i32 } else { 1i32 },
+        _ => 1i32,
+    }
+}
+
+priv fn exact_int_val(v: bloodb.bson.BsonVal) -> Option<i64> {
+    match v {
+        bloodb.bson.BsonVal.Int64(n) => .Some(n),
+        bloodb.bson.BsonVal.Int32(n) => .Some(n.to_i64()),
+        bloodb.bson.BsonVal.Double(f) => {
+            let as_i = f.to_i64()
+            if as_i.to_f64() == f { .Some(as_i) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn extract_int_field(doc: bloodb.bson.BsonDoc, field: str) -> (bool, i64) {
+    if field.is_empty() { return (false, 0i64) }
+    if !field.contains(".") {
+        let fidx = doc.find_idx(field)
+        if fidx >= 0i64 {
+            return match exact_int_val(doc.fields[fidx.to_u64()].val) {
+                .Some(n) => (true, n),
+                .None => (false, 0i64),
+            }
+        }
+        return (false, 0i64)
+    }
+    if bloodb.bson.get_path(doc, field) is .Some(v) {
+        if exact_int_val(v) is .Some(n) { return (true, n) }
+    }
+    (false, 0i64)
+}
+
+priv fn extract_canonical_field(doc: bloodb.bson.BsonDoc, field: str) -> str {
+    if !field.contains(".") {
+        let fidx = doc.find_idx(field)
+        if fidx >= 0i64 {
+            return bloodb.bson.canonical_key(doc.fields[fidx.to_u64()].val)
+        }
+        return "N:"
+    }
+    let v = bloodb.bson.get_path(doc, field) ?? bloodb.bson.BsonVal.Null
+    bloodb.bson.canonical_key(v)
+}
+
+priv fn make_id_index_def() -> IndexDef {
+    let k = bloodb.bson.BsonDoc.new()
+    k.push_i32("_id", 1i32)
+    IndexDef {
+        name: "_id_",
+        keys: k,
+        unique: true,
+        lead_field: "_id",
+        lead_dir: 1i32,
+        second_field: "",
+        second_dir: 1i32,
+        bucket_index: Map.new(),
+        buckets: Vec.new(),
+    }
+}
+
+pub fn Collection.new(name: str) -> Collection {
+    let idxs: Vec<IndexDef> = Vec.new()
+    idxs.push(make_id_index_def())
+    Collection {
+        name: name.clone(),
+        alive_coll: true,
+        docs: Vec.new(),
+        alive: Vec.new(),
+        live_count: 0u64,
+        id_int_index: Map.new(),
+        id_index: Map.new(),
+        indexes: idxs,
+    }
+}
+
+priv fn index_composite_key(doc: bloodb.bson.BsonDoc, keys: bloodb.bson.BsonDoc) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < keys.fields.len() {
+        if i > 0u64 { out.push("\x1f") }
+        out.push(extract_canonical_field(doc, keys.fields[i].key))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn add_slot_to_index(mut idx: IndexDef, slot: u64, doc: bloodb.bson.BsonDoc) {
+    if idx.name == "_id_" || idx.lead_field.is_empty() { return }
+    let k = extract_canonical_field(doc, idx.lead_field)
+    let (has_int, int_val) = extract_int_field(doc, idx.second_field)
+    let entry = SlotEntry { slot: slot, has_int: has_int, int_val: int_val }
+    if idx.bucket_index.lookup(k) is .Some(b_idx) {
+        idx.buckets[b_idx].entries.push(entry)
+        idx.buckets[b_idx].sorted = false
+    } else {
+        let b_idx = idx.buckets.len()
+        let entries: Vec<SlotEntry> = Vec.new()
+        entries.push(entry)
+        idx.buckets.push(IndexBucket { entries: move entries, sorted: true })
+        idx.bucket_index.insert(move k, b_idx)
+    }
+}
+
+priv fn remove_slot_from_index(mut idx: IndexDef, slot: u64, doc: bloodb.bson.BsonDoc) {
+    if idx.name == "_id_" || idx.lead_field.is_empty() { return }
+    let k = extract_canonical_field(doc, idx.lead_field)
+    if idx.bucket_index.lookup(k) is .Some(b_idx) {
+        let n = idx.buckets[b_idx].entries.len()
+        let i: u64 = 0u64
+        while i < n {
+            if idx.buckets[b_idx].entries[i].slot == slot {
+                let last_idx = n - 1u64
+                if i != last_idx {
+                    let last_e = idx.buckets[b_idx].entries[last_idx]
+                    idx.buckets[b_idx].entries[i] = last_e
+                    idx.buckets[b_idx].sorted = false
+                }
+                let _ = try { let _ = idx.buckets[b_idx].entries.pop()? } catch { _ => () }
+                break
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn check_unique_constraints(c: Collection, doc: bloodb.bson.BsonDoc, ignore_slot: i64) fails { DbError } {
+    let ii: u64 = 0u64
+    while ii < c.indexes.len() {
+        let idx = c.indexes[ii]
+        if idx.unique && idx.name != "_id_" && !idx.lead_field.is_empty() {
+            let lk = extract_canonical_field(doc, idx.lead_field)
+            if idx.bucket_index.lookup(lk) is .Some(b_idx) {
+                let entries = idx.buckets[b_idx].entries
+                let target_ck = index_composite_key(doc, idx.keys)
+                let si: u64 = 0u64
+                while si < entries.len() {
+                    let s = entries[si].slot
+                    if s.to_i64() != ignore_slot && s < c.alive.len() && c.alive[s] {
+                        if index_composite_key(c.docs[s], idx.keys) == target_ck {
+                            fail DbError {
+                                code: 11000i32,
+                                code_name: "DuplicateKey",
+                                errmsg: "E11000 duplicate key error collection: ${c.name} index: ${idx.name}",
+                            }
+                        }
+                    }
+                    si = si + 1u64
+                }
+            }
+        }
+        ii = ii + 1u64
+    }
+}
+
+pub fn Collection.lookup_id_slot(c: Collection, id_val: bloodb.bson.BsonVal) -> Option<u64> {
+    if exact_int_val(id_val) is .Some(n) {
+        return c.id_int_index.lookup(n)
+    }
+    let k = bloodb.bson.canonical_key(id_val)
+    c.id_index.lookup(k)
+}
+
+pub fn Collection.insert_doc(mut c: Collection, move doc: bloodb.bson.BsonDoc) -> u64 fails { DbError } {
+    let id_fidx = doc.find_idx("_id")
+    if id_fidx < 0i64 {
+        fail DbError { code: 2i32, code_name: "BadValue", errmsg: "document missing _id" }
+    }
+    let int_id = exact_int_val(doc.fields[id_fidx.to_u64()].val)
+    let str_id_key = ""
+    if int_id is .Some(n) {
+        if c.id_int_index.contains(n) {
+            fail DbError {
+                code: 11000i32,
+                code_name: "DuplicateKey",
+                errmsg: "E11000 duplicate key error collection: ${c.name} index: _id_",
+            }
+        }
+    } else {
+        str_id_key = bloodb.bson.canonical_key(doc.fields[id_fidx.to_u64()].val)
+        if c.id_index.contains(str_id_key) {
+            fail DbError {
+                code: 11000i32,
+                code_name: "DuplicateKey",
+                errmsg: "E11000 duplicate key error collection: ${c.name} index: _id_",
+            }
+        }
+    }
+    if c.indexes.len() > 1u64 {
+        check_unique_constraints(c, doc, -1i64)?
+    }
+
+    let slot = c.docs.len()
+    let ii: u64 = 1u64
+    while ii < c.indexes.len() {
+        add_slot_to_index(mut c.indexes[ii], slot, doc)
+        ii = ii + 1u64
+    }
+    c.docs.push(move doc)
+    c.alive.push(true)
+    c.live_count = c.live_count + 1u64
+    if int_id is .Some(n) {
+        c.id_int_index.insert(n, slot)
+    } else {
+        c.id_index.insert(move str_id_key, slot)
+    }
+    slot
+}
+
+priv fn is_filter_op_val(v: bloodb.bson.BsonVal) -> bool {
+    match v {
+        bloodb.bson.BsonVal.Doc(sub) => !sub.fields.is_empty() && sub.fields[0u64].key.starts_with("$$"),
+        bloodb.bson.BsonVal.Regex { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ensure_bucket_sorted(docs: Vec<bloodb.bson.BsonDoc>, mut bucket: IndexBucket, second_field: str, second_dir: i32) {
+    if bucket.sorted || bucket.entries.len() <= 1u64 {
+        bucket.sorted = true
+        return
+    }
+    let all_int = true
+    let i: u64 = 0u64
+    while i < bucket.entries.len() {
+        if !bucket.entries[i].has_int { all_int = false; break }
+        i = i + 1u64
+    }
+    if all_int {
+        if second_dir < 0i32 {
+            bucket.entries.sort_by { a, b =>
+                if a.int_val > b.int_val { std.Ordering.Less }
+                else if a.int_val < b.int_val { std.Ordering.Greater }
+                else if a.slot < b.slot { std.Ordering.Less }
+                else if a.slot > b.slot { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            }
+        } else {
+            bucket.entries.sort_by { a, b =>
+                if a.int_val < b.int_val { std.Ordering.Less }
+                else if a.int_val > b.int_val { std.Ordering.Greater }
+                else if a.slot < b.slot { std.Ordering.Less }
+                else if a.slot > b.slot { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            }
+        }
+    } else {
+        bucket.entries.sort_by { a, b =>
+            if a.has_int && b.has_int {
+                let d = if a.int_val < b.int_val { -1i32 } else if a.int_val > b.int_val { 1i32 } else { 0i32 }
+                let s = d * second_dir
+                if s < 0i32 { std.Ordering.Less } else if s > 0i32 { std.Ordering.Greater } else { std.Ordering.Equal }
+            } else {
+                let va = bloodb.bson.get_path(docs[a.slot], second_field) ?? bloodb.bson.BsonVal.Null
+                let vb = bloodb.bson.get_path(docs[b.slot], second_field) ?? bloodb.bson.BsonVal.Null
+                let s = bloodb.bson.bson_cmp(va, vb) * second_dir
+                if s < 0i32 { std.Ordering.Less } else if s > 0i32 { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        }
+    }
+    bucket.sorted = true
+}
+
+priv struct IntRangeBounds {
+    pure_int_ops: bool,
+    has_lo: bool,
+    lo_val: i64,
+    has_hi: bool,
+    hi_val: i64,
+}
+
+priv fn parse_int_range_bounds(v: bloodb.bson.BsonVal) -> IntRangeBounds {
+    let res = IntRangeBounds { pure_int_ops: false, has_lo: false, lo_val: 0i64, has_hi: false, hi_val: 0i64 }
+    if v is bloodb.bson.BsonVal.Doc(ops) {
+        if ops.fields.is_empty() { return res }
+        let ok = true
+        let i: u64 = 0u64
+        while i < ops.fields.len() {
+            let k = ops.fields[i].key
+            if exact_int_val(ops.fields[i].val) is .Some(n) {
+                if k == "$$gte" {
+                    if !res.has_lo || n > res.lo_val { res.has_lo = true; res.lo_val = n }
+                } else if k == "$$gt" {
+                    let lo = n + 1i64
+                    if !res.has_lo || lo > res.lo_val { res.has_lo = true; res.lo_val = lo }
+                } else if k == "$$lte" {
+                    if !res.has_hi || n < res.hi_val { res.has_hi = true; res.hi_val = n }
+                } else if k == "$$lt" {
+                    let hi = n - 1i64
+                    if !res.has_hi || hi < res.hi_val { res.has_hi = true; res.hi_val = hi }
+                } else if k == "$$eq" {
+                    if !res.has_lo || n > res.lo_val { res.has_lo = true; res.lo_val = n }
+                    if !res.has_hi || n < res.hi_val { res.has_hi = true; res.hi_val = n }
+                } else {
+                    ok = false
+                    break
+                }
+            } else {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+        res.pure_int_ops = ok && (res.has_lo || res.has_hi)
+    }
+    res
+}
+
+// Binary search in descending-sorted entries for first index where int_val <= target
+priv fn lower_bound_desc_le(entries: Vec<SlotEntry>, target: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].has_int && entries[mid].int_val > target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Binary search in ascending-sorted entries for first index where int_val >= target
+priv fn lower_bound_asc_ge(entries: Vec<SlotEntry>, target: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].has_int && entries[mid].int_val < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Unified high-performance query planner & slot executor:
+// Returns matching slots already sorted, skipped, and limited!
+pub fn Collection.query_slots(
+    mut c: Collection,
+    filter: bloodb.bson.BsonDoc,
+    sort_opt: Option<bloodb.bson.BsonDoc>,
+    skip: u64,
+    limit: u64
+) -> Vec<u64> {
+    // 1. Direct `_id` equality fast path (O(1), zero string allocation for integer _id!)
+    let id_fidx = filter.find_idx("_id")
+    if id_fidx >= 0i64 && !is_filter_op_val(filter.fields[id_fidx.to_u64()].val) {
+        let out: Vec<u64> = Vec.new()
+        if c.lookup_id_slot(filter.fields[id_fidx.to_u64()].val) is .Some(slot) {
+            if slot < c.alive.len() && c.alive[slot] {
+                let ok = if filter.fields.len() == 1u64 { true } else { bloodb.query.matches(c.docs[slot], filter) }
+                if ok && skip == 0u64 {
+                    out.push(slot)
+                }
+            }
+        }
+        return out
+    }
+
+    // 2. Composite secondary index fast path: equality on lead_field + lazy-sorted range/sort on second_field!
+    let has_sort = match sort_opt {
+        .Some(sd) => !sd.is_empty(),
+        .None => false,
+    }
+    let single_sort_field = ""
+    let single_sort_dir: i32 = 1i32
+    if sort_opt is .Some(sd) {
+        if sd.fields.len() == 1u64 {
+            single_sort_field = sd.fields[0u64].key.clone()
+            single_sort_dir = key_dir_of(sd.fields[0u64].val)
+        }
+    }
+
+    let ii: u64 = 1u64
+    while ii < c.indexes.len() {
+        let lead = c.indexes[ii].lead_field.clone()
+        let second = c.indexes[ii].second_field.clone()
+        let sec_dir = c.indexes[ii].second_dir
+        if !lead.is_empty() && !second.is_empty() {
+            let lf_idx = filter.find_idx(lead)
+            if lf_idx >= 0i64 && !is_filter_op_val(filter.fields[lf_idx.to_u64()].val) {
+                let sf_idx = filter.find_idx(second)
+                let sort_matches_second = has_sort && single_sort_field == second
+                let range_on_second = !has_sort && sf_idx >= 0i64 && is_filter_op_val(filter.fields[sf_idx.to_u64()].val)
+                if sort_matches_second || range_on_second {
+                    let lk = bloodb.bson.canonical_key(filter.fields[lf_idx.to_u64()].val)
+                    let b_idx_opt = c.indexes[ii].bucket_index.lookup(lk)
+                    let b_idx = match b_idx_opt {
+                        .Some(bi) => bi,
+                        .None => return Vec.new(),
+                    }
+                    ensure_bucket_sorted(c.docs, mut c.indexes[ii].buckets[b_idx], second, sec_dir)
+
+                    let bounds = if sf_idx >= 0i64 {
+                        parse_int_range_bounds(filter.fields[sf_idx.to_u64()].val)
+                    } else {
+                        IntRangeBounds { pure_int_ops: false, has_lo: false, lo_val: 0i64, has_hi: false, hi_val: 0i64 }
+                    }
+                    let expected_fields: u64 = if sf_idx >= 0i64 { 2u64 } else { 1u64 }
+                    let need_full_filter = filter.fields.len() > expected_fields || (sf_idx >= 0i64 && !bounds.pure_int_ops)
+
+                    let req_dir = if sort_matches_second { single_sort_dir } else { sec_dir }
+                    let forward = req_dir == sec_dir
+                    let entries = c.indexes[ii].buckets[b_idx].entries
+                    let n = entries.len()
+                    let cap = if limit > 0u64 && limit < n { limit } else { n }
+                    let out: Vec<u64> = Vec.with_capacity(cap)
+                    let skipped: u64 = 0u64
+
+                    if forward {
+                        // Bucket is already sorted in requested direction!
+                        let start_pos: u64 = 0u64
+                        if bounds.pure_int_ops {
+                            if sec_dir < 0i32 && bounds.has_hi {
+                                start_pos = lower_bound_desc_le(entries, bounds.hi_val)
+                            } else if sec_dir > 0i32 && bounds.has_lo {
+                                start_pos = lower_bound_asc_ge(entries, bounds.lo_val)
+                            }
+                        }
+                        let pos = start_pos
+                        while pos < n {
+                            let e = entries[pos]
+                            if bounds.pure_int_ops && e.has_int {
+                                if sec_dir < 0i32 && bounds.has_lo && e.int_val < bounds.lo_val { break }
+                                if sec_dir > 0i32 && bounds.has_hi && e.int_val > bounds.hi_val { break }
+                                if bounds.has_hi && e.int_val > bounds.hi_val { pos = pos + 1u64; continue }
+                                if bounds.has_lo && e.int_val < bounds.lo_val { pos = pos + 1u64; continue }
+                            }
+                            if e.slot < c.alive.len() && c.alive[e.slot] {
+                                let ok = if !need_full_filter && (!bounds.pure_int_ops || e.has_int) {
+                                    true
+                                } else {
+                                    bloodb.query.matches(c.docs[e.slot], filter)
+                                }
+                                if ok {
+                                    if skipped < skip {
+                                        skipped = skipped + 1u64
+                                    } else {
+                                        out.push(e.slot)
+                                        if limit > 0u64 && out.len() >= limit { return out }
+                                    }
+                                }
+                            }
+                            pos = pos + 1u64
+                        }
+                    } else {
+                        // Scan bucket in reverse order!
+                        let pos_i: i64 = n.to_i64() - 1i64
+                        while pos_i >= 0i64 {
+                            let e = entries[pos_i.to_u64()]
+                            if bounds.pure_int_ops && e.has_int {
+                                if sec_dir < 0i32 && bounds.has_hi && e.int_val > bounds.hi_val { break }
+                                if sec_dir > 0i32 && bounds.has_lo && e.int_val < bounds.lo_val { break }
+                                if bounds.has_lo && e.int_val < bounds.lo_val { pos_i = pos_i - 1i64; continue }
+                                if bounds.has_hi && e.int_val > bounds.hi_val { pos_i = pos_i - 1i64; continue }
+                            }
+                            if e.slot < c.alive.len() && c.alive[e.slot] {
+                                let ok = if !need_full_filter && (!bounds.pure_int_ops || e.has_int) {
+                                    true
+                                } else {
+                                    bloodb.query.matches(c.docs[e.slot], filter)
+                                }
+                                if ok {
+                                    if skipped < skip {
+                                        skipped = skipped + 1u64
+                                    } else {
+                                        out.push(e.slot)
+                                        if limit > 0u64 && out.len() >= limit { return out }
+                                    }
+                                }
+                            }
+                            pos_i = pos_i - 1i64
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+        ii = ii + 1u64
+    }
+
+    // 3. Leading secondary index equality candidate scan (ZERO-COPY bucket borrow!)
+    let early_cap: u64 = if !has_sort && limit > 0u64 { skip + limit } else { 0u64 }
+    let matched: Vec<u64> = Vec.new()
+    let used_idx = false
+    let jj: u64 = 1u64
+    while jj < c.indexes.len() {
+        let lead = c.indexes[jj].lead_field
+        if !lead.is_empty() {
+            let lf_idx = filter.find_idx(lead)
+            if lf_idx >= 0i64 && !is_filter_op_val(filter.fields[lf_idx.to_u64()].val) {
+                used_idx = true
+                let lk = bloodb.bson.canonical_key(filter.fields[lf_idx.to_u64()].val)
+                if c.indexes[jj].bucket_index.lookup(lk) is .Some(b_idx) {
+                    let entries = c.indexes[jj].buckets[b_idx].entries
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let s = entries[ei].slot
+                        if s < c.alive.len() && c.alive[s] && bloodb.query.matches(c.docs[s], filter) {
+                            matched.push(s)
+                            if early_cap > 0u64 && matched.len() >= early_cap { break }
+                        }
+                        ei = ei + 1u64
+                    }
+                }
+                break
+            }
+        }
+        jj = jj + 1u64
+    }
+
+    // 4. Full collection scan fallback (zero BsonDoc clones during scan!)
+    if !used_idx {
+        let i: u64 = 0u64
+        while i < c.docs.len() {
+            if c.alive[i] && bloodb.query.matches(c.docs[i], filter) {
+                matched.push(i)
+                if early_cap > 0u64 && matched.len() >= early_cap { break }
+            }
+            i = i + 1u64
+        }
+    }
+
+    // Sort slot indices (8-byte u64 swaps instead of full BsonDoc swaps!)
+    if sort_opt is .Some(sort_spec) {
+        if !sort_spec.is_empty() && matched.len() > 1u64 {
+            matched.sort_by { a, b => bloodb.query.compare_docs_by_sort(c.docs[a], c.docs[b], sort_spec) }
+        }
+    }
+
+    // Slice skip..end
+    if skip == 0u64 && (limit == 0u64 || limit >= matched.len()) {
+        return matched
+    }
+    let end = matched.len()
+    if limit > 0u64 && skip + limit < end { end = skip + limit }
+    if skip >= end { return Vec.new() }
+    let sliced: Vec<u64> = Vec.with_capacity(end - skip)
+    let k = skip
+    while k < end {
+        sliced.push(matched[k])
+        k = k + 1u64
+    }
+    sliced
+}
+
+// Fast matching slots helper for update / delete / findAndModify (zero BsonDoc clones!)
+pub fn Collection.matching_slots(c: Collection, filter: bloodb.bson.BsonDoc, limit_one: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    // 1. Direct `_id` equality fast path
+    let id_fidx = filter.find_idx("_id")
+    if id_fidx >= 0i64 && !is_filter_op_val(filter.fields[id_fidx.to_u64()].val) {
+        if c.lookup_id_slot(filter.fields[id_fidx.to_u64()].val) is .Some(slot) {
+            if slot < c.alive.len() && c.alive[slot] {
+                if filter.fields.len() == 1u64 || bloodb.query.matches(c.docs[slot], filter) {
+                    out.push(slot)
+                }
+            }
+        }
+        return out
+    }
+
+    // 2. Leading secondary index equality fast path
+    let ii: u64 = 1u64
+    while ii < c.indexes.len() {
+        let lead = c.indexes[ii].lead_field
+        if !lead.is_empty() {
+            let lf_idx = filter.find_idx(lead)
+            if lf_idx >= 0i64 && !is_filter_op_val(filter.fields[lf_idx.to_u64()].val) {
+                let lk = bloodb.bson.canonical_key(filter.fields[lf_idx.to_u64()].val)
+                if c.indexes[ii].bucket_index.lookup(lk) is .Some(b_idx) {
+                    let entries = c.indexes[ii].buckets[b_idx].entries
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let s = entries[ei].slot
+                        if s < c.alive.len() && c.alive[s] && bloodb.query.matches(c.docs[s], filter) {
+                            out.push(s)
+                            if limit_one { return out }
+                        }
+                        ei = ei + 1u64
+                    }
+                }
+                return out
+            }
+        }
+        ii = ii + 1u64
+    }
+
+    // 3. Full scan fallback
+    let i: u64 = 0u64
+    while i < c.docs.len() {
+        if c.alive[i] && bloodb.query.matches(c.docs[i], filter) {
+            out.push(i)
+            if limit_one { return out }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Collection.replace_slot(mut c: Collection, slot: u64, move new_doc: bloodb.bson.BsonDoc) fails { DbError } {
+    if slot >= c.docs.len() || !c.alive[slot] { return }
+    if c.indexes.len() > 1u64 {
+        check_unique_constraints(c, new_doc, slot.to_i64())?
+    }
+    let ii: u64 = 1u64
+    while ii < c.indexes.len() {
+        let lead = c.indexes[ii].lead_field
+        let second = c.indexes[ii].second_field
+        let old_lk = extract_canonical_field(c.docs[slot], lead)
+        let new_lk = extract_canonical_field(new_doc, lead)
+        let (old_hi, old_iv) = extract_int_field(c.docs[slot], second)
+        let (new_hi, new_iv) = extract_int_field(new_doc, second)
+        if old_lk != new_lk || old_hi != new_hi || old_iv != new_iv {
+            remove_slot_from_index(mut c.indexes[ii], slot, c.docs[slot])
+            add_slot_to_index(mut c.indexes[ii], slot, new_doc)
+        }
+        ii = ii + 1u64
+    }
+    c.docs[slot] = move new_doc
+}
+
+pub fn Collection.delete_slot(mut c: Collection, slot: u64) -> Option<bloodb.bson.BsonDoc> {
+    if slot >= c.docs.len() || !c.alive[slot] { return .None }
+    c.alive[slot] = false
+    c.live_count = c.live_count - 1u64
+    let id_fidx = c.docs[slot].find_idx("_id")
+    if id_fidx >= 0i64 {
+        if exact_int_val(c.docs[slot].fields[id_fidx.to_u64()].val) is .Some(n) {
+            let _ = c.id_int_index.remove(n)
+        } else {
+            let _ = c.id_index.remove(bloodb.bson.canonical_key(c.docs[slot].fields[id_fidx.to_u64()].val))
+        }
+    }
+    let ii: u64 = 1u64
+    while ii < c.indexes.len() {
+        remove_slot_from_index(mut c.indexes[ii], slot, c.docs[slot])
+        ii = ii + 1u64
+    }
+    let old_doc = std.mem.replace(mut c.docs[slot], bloodb.bson.BsonDoc.new())
+    .Some(move old_doc)
+}
+
+pub fn Collection.create_index(mut c: Collection, name: str, keys: bloodb.bson.BsonDoc, unique: bool) -> bool fails { DbError } {
+    let i: u64 = 0u64
+    while i < c.indexes.len() {
+        if c.indexes[i].name == name { return false }
+        i = i + 1u64
+    }
+    let lead = if !keys.fields.is_empty() { keys.fields[0u64].key.clone() } else { "" }
+    let lead_dir = if !keys.fields.is_empty() { key_dir_of(keys.fields[0u64].val) } else { 1i32 }
+    let second = if keys.fields.len() >= 2u64 { keys.fields[1u64].key.clone() } else { "" }
+    let second_dir = if keys.fields.len() >= 2u64 { key_dir_of(keys.fields[1u64].val) } else { 1i32 }
+    let idx = IndexDef {
+        name: name.clone(),
+        keys: keys.clone(),
+        unique: unique,
+        lead_field: lead,
+        lead_dir: lead_dir,
+        second_field: second,
+        second_dir: second_dir,
+        bucket_index: Map.new(),
+        buckets: Vec.new(),
+    }
+    // Populate index from existing live documents & enforce uniqueness if requested
+    let seen_unique: Set<str> = Set.new()
+    let slot: u64 = 0u64
+    while slot < c.docs.len() {
+        if c.alive[slot] {
+            if unique {
+                let ck = index_composite_key(c.docs[slot], keys)
+                if !seen_unique.insert(move ck) {
+                    fail DbError {
+                        code: 11000i32,
+                        code_name: "DuplicateKey",
+                        errmsg: "E11000 duplicate key error building unique index: ${name}",
+                    }
+                }
+            }
+            add_slot_to_index(mut idx, slot, c.docs[slot])
+        }
+        slot = slot + 1u64
+    }
+    c.indexes.push(move idx)
+    true
+}
+
+pub fn Collection.drop_index(mut c: Collection, name: str) -> bool fails { DbError } {
+    if name == "_id_" {
+        fail DbError { code: 27i32, code_name: "CannotDropIndex", errmsg: "cannot drop _id index" }
+    }
+    if name == "*" {
+        let kept: Vec<IndexDef> = Vec.new()
+        kept.push(make_id_index_def())
+        c.indexes = kept
+        return true
+    }
+    let i: u64 = 0u64
+    while i < c.indexes.len() {
+        if c.indexes[i].name == name {
+            return try {
+                let _ = c.indexes.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------- Engine + Zero-Copy DB/Coll Handles + Batched WAL Persistence ----------
+
+pub fn Engine.new(dbpath: str, persist: bool, started_ns: u64) -> Engine {
+    Engine {
+        dbs: Vec.new(),
+        db_index: Map.new(),
+        cursors: Map.new(),
+        next_cursor_id: 1i64,
+        oid_counter: 1u64,
+        dbpath: dbpath.clone(),
+        persist: persist,
+        wal_dir_ready: false,
+        total_inserts: 0u64,
+        total_queries: 0u64,
+        total_updates: 0u64,
+        total_deletes: 0u64,
+        total_commands: 0u64,
+        started_at_ns: started_ns,
+    }
+}
+
+pub fn Engine.ensure_id(mut e: Engine, move doc: bloodb.bson.BsonDoc, now_sec: u32) -> bloodb.bson.BsonDoc {
+    if !doc.contains("_id") {
+        let oid = bloodb.bson.generate_oid(now_sec, e.oid_counter)
+        e.oid_counter = e.oid_counter + 1u64
+        let ordered = bloodb.bson.BsonDoc.new()
+        ordered.fields.reserve(doc.fields.len() + 1u64)
+        ordered.push_oid("_id", move oid)
+        for f in move doc.fields {
+            ordered.fields.push(move f)
+        }
+        return ordered
+    }
+    doc
+}
+
+pub fn Engine.find_db_id(e: Engine, db_name: str) -> Option<u64> {
+    e.db_index.lookup(db_name)
+}
+
+pub fn Engine.find_coll_ids(e: Engine, db_name: str, coll_name: str) -> Option<(u64, u64)> {
+    if e.db_index.lookup(db_name) is .Some(di) {
+        if e.dbs[di].coll_index.lookup(coll_name) is .Some(ci) {
+            return .Some((di, ci))
+        }
+    }
+    .None
+}
+
+pub fn Engine.ensure_coll_ids(mut e: Engine, db_name: str, coll_name: str) -> (u64, u64) {
+    let di = match e.db_index.lookup(db_name) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = e.dbs.len()
+            e.dbs.push(Database { name: db_name.clone(), alive_db: true, colls: Vec.new(), coll_index: Map.new() })
+            e.db_index.insert(db_name.clone(), idx)
+            idx
+        }
+    }
+    let ci = match e.dbs[di].coll_index.lookup(coll_name) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = e.dbs[di].colls.len()
+            e.dbs[di].colls.push(Collection.new(coll_name))
+            e.dbs[di].coll_index.insert(coll_name.clone(), idx)
+            idx
+        }
+    }
+    (di, ci)
+}
+
+pub fn Engine.drop_collection(mut e: Engine, db_name: str, coll_name: str) -> bool {
+    if e.db_index.lookup(db_name) is .Some(di) {
+        if e.dbs[di].coll_index.remove(coll_name) is .Some(ci) {
+            let empty = Collection.new("")
+            empty.alive_coll = false
+            e.dbs[di].colls[ci] = move empty
+            return true
+        }
+    }
+    false
+}
+
+pub fn Engine.drop_database(mut e: Engine, db_name: str) -> bool {
+    if e.db_index.remove(db_name) is .Some(di) {
+        e.dbs[di] = Database { name: "", alive_db: false, colls: Vec.new(), coll_index: Map.new() }
+        return true
+    }
+    false
+}
+
+pub fn Engine.wal_path(e: Engine) -> str {
+    "${e.dbpath}/wal.bldb"
+}
+
+pub fn Engine.append_wal_bytes(mut e: Engine, data: [u8]) needs { std.sys.Fs } {
+    if !e.persist || e.dbpath.is_empty() || data.is_empty() { return }
+    let _ = try {
+        if !e.wal_dir_ready {
+            std.sys.Fs.make_dir_all(e.dbpath)?
+            e.wal_dir_ready = true
+        }
+        let fd = std.sys.Fs.open(e.wal_path(), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn Engine.append_wal(mut e: Engine, rec: bloodb.bson.BsonDoc) needs { std.sys.Fs } {
+    if !e.persist || e.dbpath.is_empty() { return }
+    let enc = bloodb.bson.encode_doc(rec)
+    e.append_wal_bytes(enc.view_of())
+}
+
+pub fn Engine.load_wal(mut e: Engine) -> u64 needs { std.sys.Fs } {
+    if !e.persist || e.dbpath.is_empty() { return 0u64 }
+    let path = e.wal_path()
+    let has_wal = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !has_wal { return 0u64 }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let bs = raw.view_of()
+    let off: u64 = 0u64
+    let replayed: u64 = 0u64
+    while off + 5u64 <= bs.len() {
+        let dec: Option<(bloodb.bson.BsonDoc, u64)> = try {
+            .Some(bloodb.bson.decode_doc_at(bs, off)?)
+        } catch {
+            _ => .None
+        }
+        let (rec, next_off) = match dec {
+            .Some(pair) => pair,
+            .None => break,
+        }
+        off = next_off
+        let op = rec.get_str("op") ?? ""
+        let dbn = rec.get_str("db") ?? ""
+        let cn = rec.get_str("coll") ?? ""
+        if op == "ins" {
+            if rec.take("doc") is .Some(bloodb.bson.BsonVal.Doc(d)) {
+                let (di, ci) = e.ensure_coll_ids(dbn, cn)
+                let _ = try { let _ = e.dbs[di].colls[ci].insert_doc(move d)? } catch { _ => () }
+                replayed = replayed + 1u64
+            }
+        } else if op == "rep" {
+            if rec.take("doc") is .Some(bloodb.bson.BsonVal.Doc(d)) {
+                let id_fidx = d.find_idx("_id")
+                if id_fidx >= 0i64 {
+                    let (di, ci) = e.ensure_coll_ids(dbn, cn)
+                    if e.dbs[di].colls[ci].lookup_id_slot(d.fields[id_fidx.to_u64()].val) is .Some(slot) {
+                        let _ = try { e.dbs[di].colls[ci].replace_slot(slot, move d)? } catch { _ => () }
+                    } else {
+                        let _ = try { let _ = e.dbs[di].colls[ci].insert_doc(move d)? } catch { _ => () }
+                    }
+                    replayed = replayed + 1u64
+                }
+            }
+        } else if op == "del" {
+            if rec.get("id") is .Some(idv) {
+                if e.find_coll_ids(dbn, cn) is .Some((di, ci)) {
+                    if e.dbs[di].colls[ci].lookup_id_slot(idv) is .Some(slot) {
+                        let _ = e.dbs[di].colls[ci].delete_slot(slot)
+                    }
+                }
+                replayed = replayed + 1u64
+            }
+        } else if op == "idx" {
+            let name = rec.get_str("name") ?? ""
+            let uniq = rec.get_bool("unique") ?? false
+            if rec.get_doc("key") is .Some(kd) {
+                let (di, ci) = e.ensure_coll_ids(dbn, cn)
+                let _ = try { let _ = e.dbs[di].colls[ci].create_index(name, kd, uniq)? } catch { _ => () }
+                replayed = replayed + 1u64
+            }
+        } else if op == "dropIdx" {
+            let name = rec.get_str("name") ?? ""
+            if e.find_coll_ids(dbn, cn) is .Some((di, ci)) {
+                let _ = try { let _ = e.dbs[di].colls[ci].drop_index(name)? } catch { _ => () }
+            }
+            replayed = replayed + 1u64
+        } else if op == "dropColl" {
+            let _ = e.drop_collection(dbn, cn)
+            replayed = replayed + 1u64
+        } else if op == "dropDb" {
+            let _ = e.drop_database(dbn)
+            replayed = replayed + 1u64
+        }
+    }
+    replayed
+}
+
+pub fn Engine.register_cursor(mut e: Engine, ns: str, move remaining: Vec<bloodb.bson.BsonDoc>) -> i64 {
+    if remaining.is_empty() { return 0i64 }
+    let cid = e.next_cursor_id
+    e.next_cursor_id = e.next_cursor_id + 1i64
+    e.cursors.insert(cid, CursorEntry { id: cid, ns: ns.clone(), docs: move remaining, offset: 0u64 })
+    cid
+}
+
+pub fn Engine.cursor_get_more(mut e: Engine, cid: i64, batch_size: u64) -> (Vec<bloodb.bson.BsonDoc>, i64) fails { DbError } {
+    let entry = match e.cursors.remove(cid) {
+        .Some(c) => c,
+        .None => fail DbError { code: 43i32, code_name: "CursorNotFound", errmsg: "cursor id ${cid} not found" },
+    }
+    let lim = if batch_size == 0u64 { 101u64 } else { batch_size }
+    let out: Vec<bloodb.bson.BsonDoc> = Vec.new()
+    let end = if entry.offset + lim < entry.docs.len() { entry.offset + lim } else { entry.docs.len() }
+    let i = entry.offset
+    while i < end {
+        out.push(entry.docs[i].clone())
+        i = i + 1u64
+    }
+    entry.offset = end
+    if entry.offset >= entry.docs.len() {
+        return (out, 0i64)
+    }
+    e.cursors.insert(cid, move entry)
+    (out, cid)
+}

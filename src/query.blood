@@ -1,0 +1,497 @@
+namespace bloodb.query
+
+// ---------- Simple Regex Matching (supports ^, $, .*, case-insensitive 'i') ----------
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn match_glob_rec(text: [u8], ti: u64, pat: [u8], pi: u64) -> bool {
+    let tl = text.len()
+    let pl = pat.len()
+    if pi == pl { return ti == tl }
+    // Handle `.*` wildcard
+    if pi + 1u64 < pl && pat[pi] == 46u8 && pat[pi + 1u64] == 42u8 {
+        let k = ti
+        while k <= tl {
+            if match_glob_rec(text, k, pat, pi + 2u64) { return true }
+            k = k + 1u64
+        }
+        return false
+    }
+    if ti < tl && (pat[pi] == 46u8 || pat[pi] == text[ti]) {
+        return match_glob_rec(text, ti + 1u64, pat, pi + 1u64)
+    }
+    false
+}
+
+pub fn match_regex(text: str, pattern: str, options: str) -> bool {
+    let ci = options.contains("i")
+    let t = if ci { to_ascii_lower(text) } else { text.clone() }
+    let p = if ci { to_ascii_lower(pattern) } else { pattern.clone() }
+    if p.is_empty() { return true }
+
+    let anchored_start = p.starts_with("^")
+    let anchored_end = p.ends_with("$$")
+    let inner = p
+    if anchored_start { inner = inner[1u64..inner.len()].clone() }
+    if anchored_end && !inner.is_empty() { inner = inner[0u64..(inner.len() - 1u64)].clone() }
+
+    if !inner.contains(".") {
+        if anchored_start && anchored_end { return t == inner }
+        if anchored_start { return t.starts_with(inner) }
+        if anchored_end { return t.ends_with(inner) }
+        return t.contains(inner)
+    }
+
+    let tb = std.bytes.of_str(t)
+    let full_pat = ""
+    if !anchored_start { full_pat.push(".*") }
+    full_pat.push(inner)
+    if !anchored_end { full_pat.push(".*") }
+    let pb = std.bytes.of_str(full_pat)
+    match_glob_rec(tb.view_of(), 0u64, pb.view_of(), 0u64)
+}
+
+// ---------- Value-Level & Operator Matching ----------
+
+priv fn is_operator_doc(d: bloodb.bson.BsonDoc) -> bool {
+    if d.fields.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key.starts_with("$$") { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn val_eq_or_in_array(field_val: bloodb.bson.BsonVal, target: bloodb.bson.BsonVal) -> bool {
+    if bloodb.bson.bson_eq(field_val, target) { return true }
+    if field_val is bloodb.bson.BsonVal.Array(arr) {
+        let i: u64 = 0u64
+        while i < arr.len() {
+            if bloodb.bson.bson_eq(arr[i], target) { return true }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn matches_type(v: bloodb.bson.BsonVal, spec: bloodb.bson.BsonVal) -> bool {
+    match spec {
+        bloodb.bson.BsonVal.Int32(code) => bloodb.bson.bson_type_code(v) == code,
+        bloodb.bson.BsonVal.Int64(code) => bloodb.bson.bson_type_code(v) == code.to_i32(),
+        bloodb.bson.BsonVal.Str(alias) => {
+            if alias == "number" { return bloodb.bson.is_number(v) }
+            bloodb.bson.bson_type_alias(v) == alias
+        }
+        bloodb.bson.BsonVal.Array(arr) => {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if matches_type(v, arr[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn match_cmp_op_present(op: str, fv: bloodb.bson.BsonVal, arg: bloodb.bson.BsonVal, full_ops: bloodb.bson.BsonDoc) -> bool {
+    if op == "$$exists" {
+        let want = match arg {
+            bloodb.bson.BsonVal.Bool(b) => b,
+            bloodb.bson.BsonVal.Int32(n) => n != 0i32,
+            bloodb.bson.BsonVal.Int64(n) => n != 0i64,
+            _ => true,
+        }
+        return want
+    }
+    if op == "$$eq" {
+        return val_eq_or_in_array(fv, arg)
+    }
+    if op == "$$ne" {
+        return !val_eq_or_in_array(fv, arg)
+    }
+    if op == "$$not" {
+        if arg is bloodb.bson.BsonVal.Doc(sub) {
+            return !match_field_ops_present(fv, sub)
+        }
+        if arg is bloodb.bson.BsonVal.Regex { pattern, options } {
+            if fv is bloodb.bson.BsonVal.Str(s) {
+                return !match_regex(s, pattern, options)
+            }
+            return true
+        }
+        return false
+    }
+    if op == "$$gt" || op == "$$gte" || op == "$$lt" || op == "$$lte" {
+        if fv is bloodb.bson.BsonVal.Array(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if match_cmp_op_present(op, arr[i], arg, full_ops) { return true }
+                i = i + 1u64
+            }
+            return false
+        }
+        // Only compare compatible BSON types (numbers compare across int/long/double)
+        if bloodb.bson.type_rank(fv) != bloodb.bson.type_rank(arg) { return false }
+        let c = bloodb.bson.bson_cmp(fv, arg)
+        if op == "$$gt" { return c > 0i32 }
+        if op == "$$gte" { return c >= 0i32 }
+        if op == "$$lt" { return c < 0i32 }
+        return c <= 0i32
+    }
+    if op == "$$in" {
+        if arg is bloodb.bson.BsonVal.Array(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if val_eq_or_in_array(fv, arr[i]) { return true }
+                i = i + 1u64
+            }
+        }
+        return false
+    }
+    if op == "$$nin" {
+        if arg is bloodb.bson.BsonVal.Array(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if val_eq_or_in_array(fv, arr[i]) { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        return false
+    }
+    if op == "$$type" {
+        return matches_type(fv, arg)
+    }
+    if op == "$$size" {
+        if fv is bloodb.bson.BsonVal.Array(arr) {
+            let want = match arg {
+                bloodb.bson.BsonVal.Int32(n) => n.to_i64(),
+                bloodb.bson.BsonVal.Int64(n) => n,
+                _ => -1i64,
+            }
+            return arr.len().to_i64() == want
+        }
+        return false
+    }
+    if op == "$$all" {
+        if fv is bloodb.bson.BsonVal.Array(_) {
+            if arg is bloodb.bson.BsonVal.Array(reqs) {
+                let i: u64 = 0u64
+                while i < reqs.len() {
+                    if !val_eq_or_in_array(fv, reqs[i]) { return false }
+                    i = i + 1u64
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if op == "$$elemMatch" {
+        if fv is bloodb.bson.BsonVal.Array(arr) {
+            if arg is bloodb.bson.BsonVal.Doc(sub) {
+                let is_op = is_operator_doc(sub)
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    if is_op {
+                        if match_field_ops_present(arr[i], sub) { return true }
+                    } else if arr[i] is bloodb.bson.BsonVal.Doc(elem_doc) {
+                        if matches(elem_doc, sub) { return true }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        return false
+    }
+    if op == "$$regex" {
+        let opts = match full_ops.get_str("$$options") {
+            .Some(o) => o,
+            .None => "",
+        }
+        let pat = match arg {
+            bloodb.bson.BsonVal.Str(s) => s.clone(),
+            bloodb.bson.BsonVal.Regex { pattern, options } => {
+                if opts.is_empty() { opts = options.clone() }
+                pattern.clone()
+            }
+            _ => return false,
+        }
+        if fv is bloodb.bson.BsonVal.Str(s) {
+            return match_regex(s, pat, opts)
+        }
+        if fv is bloodb.bson.BsonVal.Array(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if arr[i] is bloodb.bson.BsonVal.Str(s) {
+                    if match_regex(s, pat, opts) { return true }
+                }
+                i = i + 1u64
+            }
+        }
+        return false
+    }
+    if op == "$$options" {
+        return true
+    }
+    false
+}
+
+priv fn match_cmp_op_missing(op: str, arg: bloodb.bson.BsonVal) -> bool {
+    if op == "$$exists" {
+        let want = match arg {
+            bloodb.bson.BsonVal.Bool(b) => b,
+            bloodb.bson.BsonVal.Int32(n) => n != 0i32,
+            bloodb.bson.BsonVal.Int64(n) => n != 0i64,
+            _ => true,
+        }
+        return !want
+    }
+    if op == "$$eq" {
+        return arg is bloodb.bson.BsonVal.Null
+    }
+    if op == "$$ne" {
+        return !(arg is bloodb.bson.BsonVal.Null)
+    }
+    if op == "$$not" {
+        if arg is bloodb.bson.BsonVal.Doc(sub) {
+            return !match_field_ops_missing(sub)
+        }
+        if arg is bloodb.bson.BsonVal.Regex { .. } {
+            return true
+        }
+        return false
+    }
+    if op == "$$options" {
+        return true
+    }
+    false
+}
+
+priv fn match_field_ops_present(fv: bloodb.bson.BsonVal, ops_doc: bloodb.bson.BsonDoc) -> bool {
+    let i: u64 = 0u64
+    while i < ops_doc.fields.len() {
+        if !match_cmp_op_present(ops_doc.fields[i].key, fv, ops_doc.fields[i].val, ops_doc) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn match_field_ops_missing(ops_doc: bloodb.bson.BsonDoc) -> bool {
+    let i: u64 = 0u64
+    while i < ops_doc.fields.len() {
+        if !match_cmp_op_missing(ops_doc.fields[i].key, ops_doc.fields[i].val) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn match_present_val(fv: bloodb.bson.BsonVal, filter_val: bloodb.bson.BsonVal) -> bool {
+    match filter_val {
+        bloodb.bson.BsonVal.Doc(sub) => {
+            if is_operator_doc(sub) {
+                match_field_ops_present(fv, sub)
+            } else {
+                val_eq_or_in_array(fv, filter_val)
+            }
+        }
+        bloodb.bson.BsonVal.Regex { pattern, options } => {
+            match fv {
+                bloodb.bson.BsonVal.Str(s) => match_regex(s, pattern, options),
+                _ => false,
+            }
+        }
+        bloodb.bson.BsonVal.Null => {
+            fv is bloodb.bson.BsonVal.Null
+        }
+        _ => val_eq_or_in_array(fv, filter_val),
+    }
+}
+
+priv fn match_missing_val(filter_val: bloodb.bson.BsonVal) -> bool {
+    match filter_val {
+        bloodb.bson.BsonVal.Doc(sub) => {
+            if is_operator_doc(sub) { match_field_ops_missing(sub) } else { false }
+        }
+        bloodb.bson.BsonVal.Null => true,
+        _ => false,
+    }
+}
+
+pub fn matches(doc: bloodb.bson.BsonDoc, filter: bloodb.bson.BsonDoc) -> bool {
+    let i: u64 = 0u64
+    while i < filter.fields.len() {
+        let k = filter.fields[i].key
+        if k == "$$and" {
+            if filter.fields[i].val is bloodb.bson.BsonVal.Array(clauses) {
+                let j: u64 = 0u64
+                while j < clauses.len() {
+                    if clauses[j] is bloodb.bson.BsonVal.Doc(cd) {
+                        if !matches(doc, cd) { return false }
+                    }
+                    j = j + 1u64
+                }
+            }
+        } else if k == "$$or" {
+            if filter.fields[i].val is bloodb.bson.BsonVal.Array(clauses) {
+                let any_ok = false
+                let j: u64 = 0u64
+                while j < clauses.len() {
+                    if clauses[j] is bloodb.bson.BsonVal.Doc(cd) {
+                        if matches(doc, cd) { any_ok = true; break }
+                    }
+                    j = j + 1u64
+                }
+                if !any_ok { return false }
+            }
+        } else if k == "$$nor" {
+            if filter.fields[i].val is bloodb.bson.BsonVal.Array(clauses) {
+                let j: u64 = 0u64
+                while j < clauses.len() {
+                    if clauses[j] is bloodb.bson.BsonVal.Doc(cd) {
+                        if matches(doc, cd) { return false }
+                    }
+                    j = j + 1u64
+                }
+            }
+        } else if !k.contains(".") {
+            // Zero-clone fast path for top-level fields!
+            let fidx = doc.find_idx(k)
+            let ok = if fidx >= 0i64 {
+                match_present_val(doc.fields[fidx.to_u64()].val, filter.fields[i].val)
+            } else {
+                match_missing_val(filter.fields[i].val)
+            }
+            if !ok { return false }
+        } else {
+            let field_opt = bloodb.bson.get_path(doc, k)
+            let ok = match field_opt {
+                .Some(fv) => match_present_val(fv, filter.fields[i].val),
+                .None => match_missing_val(filter.fields[i].val),
+            }
+            if !ok { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ---------- Multi-Key Sort Comparator ----------
+
+pub fn compare_docs_by_sort(a: bloodb.bson.BsonDoc, b: bloodb.bson.BsonDoc, sort_spec: bloodb.bson.BsonDoc) -> std.Ordering {
+    let i: u64 = 0u64
+    while i < sort_spec.fields.len() {
+        let key = sort_spec.fields[i].key
+        let dir = match sort_spec.fields[i].val {
+            bloodb.bson.BsonVal.Int32(n) => if n < 0i32 { -1i32 } else { 1i32 },
+            bloodb.bson.BsonVal.Int64(n) => if n < 0i64 { -1i32 } else { 1i32 },
+            bloodb.bson.BsonVal.Double(n) => if n < 0.0 { -1i32 } else { 1i32 },
+            _ => 1i32,
+        }
+        let c = if !key.contains(".") {
+            let ai = a.find_idx(key)
+            let bi = b.find_idx(key)
+            if ai >= 0i64 && bi >= 0i64 {
+                bloodb.bson.bson_cmp(a.fields[ai.to_u64()].val, b.fields[bi.to_u64()].val) * dir
+            } else if ai >= 0i64 {
+                bloodb.bson.bson_cmp(a.fields[ai.to_u64()].val, bloodb.bson.BsonVal.Null) * dir
+            } else if bi >= 0i64 {
+                bloodb.bson.bson_cmp(bloodb.bson.BsonVal.Null, b.fields[bi.to_u64()].val) * dir
+            } else {
+                0i32
+            }
+        } else {
+            let va = bloodb.bson.get_path(a, key) ?? bloodb.bson.BsonVal.Null
+            let vb = bloodb.bson.get_path(b, key) ?? bloodb.bson.BsonVal.Null
+            bloodb.bson.bson_cmp(va, vb) * dir
+        }
+        if c < 0i32 { return std.Ordering.Less }
+        if c > 0i32 { return std.Ordering.Greater }
+        i = i + 1u64
+    }
+    std.Ordering.Equal
+}
+
+// ---------- Projection Engine ----------
+
+pub fn apply_projection(doc: bloodb.bson.BsonDoc, proj: bloodb.bson.BsonDoc) -> bloodb.bson.BsonDoc {
+    if proj.is_empty() { return doc.clone() }
+    let has_inclusion = false
+    let include_id = true
+    let i: u64 = 0u64
+    while i < proj.fields.len() {
+        let k = proj.fields[i].key
+        let flag = match proj.fields[i].val {
+            bloodb.bson.BsonVal.Bool(b) => b,
+            bloodb.bson.BsonVal.Int32(n) => n != 0i32,
+            bloodb.bson.BsonVal.Int64(n) => n != 0i64,
+            bloodb.bson.BsonVal.Double(n) => n != 0.0,
+            _ => true,
+        }
+        if k == "_id" {
+            include_id = flag
+        } else if flag {
+            has_inclusion = true
+        }
+        i = i + 1u64
+    }
+
+    let out = bloodb.bson.BsonDoc.new()
+    if has_inclusion {
+        if include_id {
+            if doc.get("_id") is .Some(idv) {
+                out.push("_id", move idv)
+            }
+        }
+        let j: u64 = 0u64
+        while j < proj.fields.len() {
+            let k = proj.fields[j].key
+            if k != "_id" {
+                let flag = match proj.fields[j].val {
+                    bloodb.bson.BsonVal.Bool(b) => b,
+                    bloodb.bson.BsonVal.Int32(n) => n != 0i32,
+                    bloodb.bson.BsonVal.Int64(n) => n != 0i64,
+                    bloodb.bson.BsonVal.Double(n) => n != 0.0,
+                    _ => true,
+                }
+                if flag {
+                    if bloodb.bson.get_path(doc, k) is .Some(v) {
+                        bloodb.bson.set_path(mut out, k, move v)
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+    } else {
+        // Exclusion mode
+        let j: u64 = 0u64
+        while j < doc.fields.len() {
+            let k = doc.fields[j].key
+            let excluded = if k == "_id" { !include_id } else { proj.contains(k) }
+            if !excluded {
+                out.push(k, doc.fields[j].val.clone())
+            }
+            j = j + 1u64
+        }
+    }
+    out
+}

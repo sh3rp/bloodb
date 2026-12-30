@@ -1,0 +1,905 @@
+namespace bloodb.commands
+
+priv fn ok_doc() -> bloodb.bson.BsonDoc {
+    let d = bloodb.bson.BsonDoc.new()
+    d.push_f64("ok", 1.0)
+    d
+}
+
+priv fn err_doc(code: i32, code_name: str, msg: str) -> bloodb.bson.BsonDoc {
+    let d = bloodb.bson.BsonDoc.new()
+    d.push_f64("ok", 0.0)
+    d.push_i32("code", code)
+    d.push_str("codeName", code_name)
+    d.push_str("errmsg", msg)
+    d
+}
+
+priv fn default_index_name(keys: bloodb.bson.BsonDoc) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < keys.fields.len() {
+        if i > 0u64 { out.push("_") }
+        out.push(keys.fields[i].key)
+        out.push("_")
+        let dir = match keys.fields[i].val {
+            bloodb.bson.BsonVal.Int32(n) => "${n}",
+            bloodb.bson.BsonVal.Int64(n) => "${n}",
+            bloodb.bson.BsonVal.Double(n) => "${n.to_i64()}",
+            bloodb.bson.BsonVal.Str(s) => s.clone(),
+            _ => "1",
+        }
+        out.push(dir)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn cmd_name_of(cmd: bloodb.bson.BsonDoc) -> str {
+    if cmd.fields.is_empty() { return "" }
+    let i: u64 = 0u64
+    while i < cmd.fields.len() {
+        let k = cmd.fields[i].key
+        if !k.starts_with("$$") && k != "lsid" && k != "txnNumber" {
+            return k.clone()
+        }
+        i = i + 1u64
+    }
+    cmd.fields[0u64].key.clone()
+}
+
+priv fn build_cursor_resp(
+    mut eng: bloodb.storage.Engine,
+    ns: str,
+    move all_docs: Vec<bloodb.bson.BsonDoc>,
+    batch_size: u64,
+    single_batch: bool,
+    is_get_more: bool
+) -> bloodb.bson.BsonDoc {
+    let total = all_docs.len()
+    let eff_batch = if single_batch || batch_size == 0u64 {
+        if single_batch { total } else { 101u64 }
+    } else {
+        batch_size
+    }
+    let first_n = if eff_batch < total { eff_batch } else { total }
+    let first_arr: Vec<bloodb.bson.BsonVal> = Vec.with_capacity(first_n)
+    let cid: i64 = 0i64
+    if first_n >= total {
+        // Zero-clone fast path: move every doc straight into the response array!
+        for d in move all_docs {
+            first_arr.push(bloodb.bson.BsonVal.Doc(move d))
+        }
+    } else {
+        let rem: Vec<bloodb.bson.BsonDoc> = Vec.with_capacity(total - first_n)
+        let idx: u64 = 0u64
+        for d in move all_docs {
+            if idx < first_n {
+                first_arr.push(bloodb.bson.BsonVal.Doc(move d))
+            } else {
+                rem.push(move d)
+            }
+            idx = idx + 1u64
+        }
+        cid = eng.register_cursor(ns, move rem)
+    }
+    let cur = bloodb.bson.BsonDoc.new()
+    cur.push_i64("id", cid)
+    cur.push_str("ns", ns)
+    cur.push_array(if is_get_more { "nextBatch" } else { "firstBatch" }, move first_arr)
+    let resp = ok_doc()
+    resp.push_doc("cursor", move cur)
+    resp
+}
+
+pub fn dispatch(
+    mut eng: bloodb.storage.Engine,
+    db_name: str,
+    move cmd: bloodb.bson.BsonDoc,
+    now_ns: u64
+) -> bloodb.bson.BsonDoc needs { std.sys.Fs } {
+    eng.total_commands = eng.total_commands + 1u64
+    let cname = cmd_name_of(cmd)
+    let now_ms = (now_ns / 1_000_000u64).to_i64()
+    let now_sec = (now_ns / 1_000_000_000u64).to_u32()
+
+    // ---------- Handshake, Ping & Server Diagnostics ----------
+
+    if cname == "hello" || cname == "isMaster" || cname == "ismaster" {
+        let r = ok_doc()
+        r.push_bool("isWritablePrimary", true)
+        if cname != "hello" { r.push_bool("ismaster", true) }
+        r.push_i32("maxBsonObjectSize", 16_777_216i32)
+        r.push_i32("maxMessageSizeBytes", 48_000_000i32)
+        r.push_i32("maxWriteBatchSize", 100_000i32)
+        r.push("localTime", bloodb.bson.BsonVal.UtcDatetime(now_ms))
+        r.push_i32("logicalSessionTimeoutMinutes", 30i32)
+        r.push_i32("connectionId", 1i32)
+        r.push_i32("minWireVersion", 0i32)
+        r.push_i32("maxWireVersion", 21i32)
+        r.push_bool("readOnly", false)
+        return r
+    }
+
+    if cname == "ping" || cname == "endSessions" || cname == "getFreeMonitoringStatus" {
+        return ok_doc()
+    }
+
+    if cname == "buildInfo" || cname == "buildinfo" {
+        let r = ok_doc()
+        r.push_str("version", "7.0.0-bloodb")
+        r.push_str("gitVersion", "bloodb-0.1.0")
+        let varr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        varr.push(bloodb.bson.BsonVal.Int32(7i32))
+        varr.push(bloodb.bson.BsonVal.Int32(0i32))
+        varr.push(bloodb.bson.BsonVal.Int32(0i32))
+        varr.push(bloodb.bson.BsonVal.Int32(0i32))
+        r.push_array("versionArray", move varr)
+        r.push_i32("bits", 64i32)
+        r.push_i32("maxBsonObjectSize", 16_777_216i32)
+        r.push_str("storageEngine", "bloodb-wal")
+        return r
+    }
+
+    if cname == "serverStatus" {
+        let r = ok_doc()
+        r.push_str("host", "bloodb")
+        r.push_str("version", "7.0.0-bloodb")
+        r.push_str("process", "bloodb")
+        let uptime_s = if now_ns >= eng.started_at_ns { (now_ns - eng.started_at_ns) / 1_000_000_000u64 } else { 0u64 }
+        r.push_i64("uptime", uptime_s.to_i64())
+        r.push("localTime", bloodb.bson.BsonVal.UtcDatetime(now_ms))
+        let opcounters = bloodb.bson.BsonDoc.new()
+        opcounters.push_i64("insert", eng.total_inserts.to_i64())
+        opcounters.push_i64("query", eng.total_queries.to_i64())
+        opcounters.push_i64("update", eng.total_updates.to_i64())
+        opcounters.push_i64("delete", eng.total_deletes.to_i64())
+        opcounters.push_i64("command", eng.total_commands.to_i64())
+        r.push_doc("opcounters", move opcounters)
+        return r
+    }
+
+    if cname == "hostInfo" {
+        let sys = bloodb.bson.BsonDoc.new()
+        sys.push_str("hostname", "bloodb")
+        let os_d = bloodb.bson.BsonDoc.new()
+        os_d.push_str("type", if std.os.macos() { "Darwin" } else if std.os.linux() { "Linux" } else { "Unix" })
+        let r = ok_doc()
+        r.push_doc("system", move sys)
+        r.push_doc("os", move os_d)
+        return r
+    }
+
+    if cname == "connectionStatus" {
+        let auth_info = bloodb.bson.BsonDoc.new()
+        auth_info.push_array("authenticatedUsers", Vec.new())
+        auth_info.push_array("authenticatedUserRoles", Vec.new())
+        let r = ok_doc()
+        r.push_doc("authInfo", move auth_info)
+        return r
+    }
+
+    if cname == "whatsmyuri" {
+        let r = ok_doc()
+        r.push_str("you", "127.0.0.1:0")
+        return r
+    }
+
+    if cname == "getParameter" || cname == "getCmdLineOpts" {
+        let r = ok_doc()
+        r.push_str("featureCompatibilityVersion", "7.0")
+        return r
+    }
+
+    // ---------- Discovery & DDL ----------
+
+    if cname == "listDatabases" {
+        let dbs_arr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let i: u64 = 0u64
+        while i < eng.dbs.len() {
+            if eng.dbs[i].alive_db {
+                let d_entry = bloodb.bson.BsonDoc.new()
+                d_entry.push_str("name", eng.dbs[i].name)
+                let total_docs: u64 = 0u64
+                let j: u64 = 0u64
+                while j < eng.dbs[i].colls.len() {
+                    if eng.dbs[i].colls[j].alive_coll {
+                        total_docs = total_docs + eng.dbs[i].colls[j].live_count
+                    }
+                    j = j + 1u64
+                }
+                d_entry.push_f64("sizeOnDisk", (total_docs * 256u64).to_f64())
+                d_entry.push_bool("empty", total_docs == 0u64)
+                dbs_arr.push(bloodb.bson.BsonVal.Doc(move d_entry))
+            }
+            i = i + 1u64
+        }
+        let r = ok_doc()
+        r.push_array("databases", move dbs_arr)
+        r.push_f64("totalSize", 0.0)
+        return r
+    }
+
+    if cname == "listCollections" {
+        let out_docs: Vec<bloodb.bson.BsonDoc> = Vec.new()
+        if eng.find_db_id(db_name) is .Some(di) {
+            let filter = cmd.get_doc("filter") ?? bloodb.bson.BsonDoc.new()
+            let i: u64 = 0u64
+            while i < eng.dbs[di].colls.len() {
+                if eng.dbs[di].colls[i].alive_coll {
+                    let row = bloodb.bson.BsonDoc.new()
+                    row.push_str("name", eng.dbs[di].colls[i].name)
+                    row.push_str("type", "collection")
+                    row.push_doc("options", bloodb.bson.BsonDoc.new())
+                    if bloodb.query.matches(row, filter) {
+                        out_docs.push(move row)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        return build_cursor_resp(mut eng, "${db_name}.$$cmd.listCollections", move out_docs, 1000u64, true, false)
+    }
+
+    if cname == "create" {
+        let coll_name = cmd.get_str("create") ?? ""
+        if coll_name.is_empty() { return err_doc(2i32, "BadValue", "missing collection name") }
+        let _ = eng.ensure_coll_ids(db_name, coll_name)
+        return ok_doc()
+    }
+
+    if cname == "drop" {
+        let coll_name = cmd.get_str("drop") ?? ""
+        if eng.drop_collection(db_name, coll_name) {
+            let rec = bloodb.bson.BsonDoc.new()
+            rec.push_str("op", "dropColl")
+            rec.push_str("db", db_name)
+            rec.push_str("coll", coll_name)
+            eng.append_wal(rec)
+        }
+        let r = ok_doc()
+        r.push_str("ns", "${db_name}.${coll_name}")
+        return r
+    }
+
+    if cname == "dropDatabase" {
+        let _ = eng.drop_database(db_name)
+        let rec = bloodb.bson.BsonDoc.new()
+        rec.push_str("op", "dropDb")
+        rec.push_str("db", db_name)
+        eng.append_wal(rec)
+        let r = ok_doc()
+        r.push_str("dropped", db_name)
+        return r
+    }
+
+    if cname == "dbStats" {
+        let colls_n: i64 = 0i64
+        let objs_n: i64 = 0i64
+        let idxs_n: i64 = 0i64
+        if eng.find_db_id(db_name) is .Some(di) {
+            let i: u64 = 0u64
+            while i < eng.dbs[di].colls.len() {
+                if eng.dbs[di].colls[i].alive_coll {
+                    colls_n = colls_n + 1i64
+                    objs_n = objs_n + eng.dbs[di].colls[i].live_count.to_i64()
+                    idxs_n = idxs_n + eng.dbs[di].colls[i].indexes.len().to_i64()
+                }
+                i = i + 1u64
+            }
+        }
+        let r = ok_doc()
+        r.push_str("db", db_name)
+        r.push_i64("collections", colls_n)
+        r.push_i64("objects", objs_n)
+        r.push_i64("indexes", idxs_n)
+        r.push_f64("dataSize", (objs_n * 256i64).to_f64())
+        return r
+    }
+
+    if cname == "collStats" {
+        let coll_name = cmd.get_str("collStats") ?? ""
+        let live_n: i64 = 0i64
+        let idx_n: i64 = 1i64
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            live_n = eng.dbs[di].colls[ci].live_count.to_i64()
+            idx_n = eng.dbs[di].colls[ci].indexes.len().to_i64()
+        }
+        let r = ok_doc()
+        r.push_str("ns", "${db_name}.${coll_name}")
+        r.push_i64("count", live_n)
+        r.push_i64("nindexes", idx_n)
+        r.push_f64("size", (live_n * 256i64).to_f64())
+        return r
+    }
+
+    // ---------- CRUD: insert (zero-copy move + batched WAL!) ----------
+
+    if cname == "insert" {
+        let coll_name = cmd.get_str("insert") ?? ""
+        if coll_name.is_empty() { return err_doc(2i32, "BadValue", "insert requires collection name") }
+        let ordered = cmd.get_bool("ordered") ?? true
+        let docs_arr = cmd.take_array("documents") ?? Vec.new()
+        let (di, ci) = eng.ensure_coll_ids(db_name, coll_name)
+
+        let batch_len = docs_arr.len()
+        eng.dbs[di].colls[ci].docs.reserve(batch_len)
+        eng.dbs[di].colls[ci].alive.reserve(batch_len)
+
+        let persist = eng.persist && !eng.dbpath.is_empty()
+        let wal_buf = std.bytes.Bytes.with_capacity(if persist { batch_len * 384u64 } else { 0u64 })
+        let inserted: i64 = 0i64
+        let write_errs: Vec<bloodb.bson.BsonVal> = Vec.new()
+
+        let i: u64 = 0u64
+        for raw_val in move docs_arr {
+            if raw_val is bloodb.bson.BsonVal.Doc(raw_d) {
+                let d = eng.ensure_id(move raw_d, now_sec)
+                let ins_res: Result<u64, bloodb.storage.DbError> = try eng.dbs[di].colls[ci].insert_doc(move d)
+                match ins_res {
+                    .Err(de) => {
+                        let we = bloodb.bson.BsonDoc.new()
+                        we.push_i32("index", i.to_i32())
+                        we.push_i32("code", de.code)
+                        we.push_str("errmsg", de.errmsg)
+                        write_errs.push(bloodb.bson.BsonVal.Doc(move we))
+                        if ordered { break }
+                    }
+                    .Ok(slot) => {
+                        inserted = inserted + 1i64
+                        eng.total_inserts = eng.total_inserts + 1u64
+                        if persist {
+                            bloodb.bson.encode_wal_doc_rec_into(mut wal_buf, "ins", db_name, coll_name, eng.dbs[di].colls[ci].docs[slot])
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        if persist && !wal_buf.is_empty() {
+            eng.append_wal_bytes(wal_buf.view_of())
+        }
+        let r = ok_doc()
+        r.push_i64("n", inserted)
+        if !write_errs.is_empty() {
+            r.push_array("writeErrors", move write_errs)
+        }
+        return r
+    }
+
+    // ---------- CRUD: find (zero-copy + lazy-sorted composite index fast path!) ----------
+
+    if cname == "find" {
+        let coll_name = cmd.get_str("find") ?? ""
+        eng.total_queries = eng.total_queries + 1u64
+        let filter = cmd.get_doc("filter") ?? bloodb.bson.BsonDoc.new()
+        let sort_opt = cmd.get_doc("sort")
+        let proj_opt = cmd.get_doc("projection")
+        let skip_i = cmd.get_i64("skip") ?? 0i64
+        let limit_i = cmd.get_i64("limit") ?? 0i64
+        let batch_i = cmd.get_i64("batchSize") ?? 0i64
+        let single_batch = cmd.get_bool("singleBatch") ?? false
+
+        let out: Vec<bloodb.bson.BsonDoc> = Vec.new()
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            let skip_u = if skip_i > 0i64 { skip_i.to_u64() } else { 0u64 }
+            let lim_u = if limit_i > 0i64 { limit_i.to_u64() } else { 0u64 }
+            let slots = eng.dbs[di].colls[ci].query_slots(filter, sort_opt, skip_u, lim_u)
+            out.reserve(slots.len())
+            let i: u64 = 0u64
+            while i < slots.len() {
+                let s = slots[i]
+                let d = match proj_opt {
+                    .Some(ref_p) => bloodb.query.apply_projection(eng.dbs[di].colls[ci].docs[s], ref_p),
+                    .None => eng.dbs[di].colls[ci].docs[s].clone(),
+                }
+                out.push(move d)
+                i = i + 1u64
+            }
+        }
+        let bsz = if batch_i > 0i64 { batch_i.to_u64() } else { 0u64 }
+        return build_cursor_resp(mut eng, "${db_name}.${coll_name}", move out, bsz, single_batch, false)
+    }
+
+    // ---------- Cursors: getMore & killCursors ----------
+
+    if cname == "getMore" {
+        let cid = cmd.get_i64("getMore") ?? 0i64
+        let coll_name = cmd.get_str("collection") ?? ""
+        let raw_bsz = cmd.get_i64("batchSize") ?? 101i64
+        let bsz = (if raw_bsz < 1i64 { 1i64 } else { raw_bsz }).to_u64()
+        let gm = try {
+            let (batch, next_cid) = eng.cursor_get_more(cid, bsz)?
+            let arr: Vec<bloodb.bson.BsonVal> = Vec.with_capacity(batch.len())
+            for d in move batch {
+                arr.push(bloodb.bson.BsonVal.Doc(move d))
+            }
+            let cur = bloodb.bson.BsonDoc.new()
+            cur.push_i64("id", next_cid)
+            cur.push_str("ns", "${db_name}.${coll_name}")
+            cur.push_array("nextBatch", move arr)
+            let r = ok_doc()
+            r.push_doc("cursor", move cur)
+            r
+        } catch {
+            bloodb.storage.DbError { code, code_name, errmsg } => err_doc(code, code_name, errmsg)
+        }
+        return gm
+    }
+
+    if cname == "killCursors" {
+        let cids = cmd.get_array("cursors") ?? Vec.new()
+        let killed: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let not_found: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let i: u64 = 0u64
+        while i < cids.len() {
+            let cid = match cids[i] {
+                bloodb.bson.BsonVal.Int64(n) => n,
+                bloodb.bson.BsonVal.Int32(n) => n.to_i64(),
+                _ => 0i64,
+            }
+            if eng.cursors.remove(cid).is_some() {
+                killed.push(bloodb.bson.BsonVal.Int64(cid))
+            } else {
+                not_found.push(bloodb.bson.BsonVal.Int64(cid))
+            }
+            i = i + 1u64
+        }
+        let r = ok_doc()
+        r.push_array("cursorsKilled", move killed)
+        r.push_array("cursorsNotFound", move not_found)
+        r.push_array("cursorsAlive", Vec.new())
+        r.push_array("cursorsUnknown", Vec.new())
+        return r
+    }
+
+    // ---------- CRUD: update (in-place + batched WAL!) ----------
+
+    if cname == "update" {
+        let coll_name = cmd.get_str("update") ?? ""
+        let updates = cmd.take_array("updates") ?? Vec.new()
+        let (di, ci) = eng.ensure_coll_ids(db_name, coll_name)
+        let persist = eng.persist && !eng.dbpath.is_empty()
+        let wal_buf = std.bytes.Bytes.with_capacity(if persist { updates.len() * 384u64 } else { 0u64 })
+        let matched_n: i64 = 0i64
+        let modified_n: i64 = 0i64
+        let upserted_arr: Vec<bloodb.bson.BsonVal> = Vec.new()
+        let write_errs: Vec<bloodb.bson.BsonVal> = Vec.new()
+
+        let ui: u64 = 0u64
+        while ui < updates.len() {
+            if updates[ui] is bloodb.bson.BsonVal.Doc(spec) {
+                let q = spec.get_doc("q") ?? bloodb.bson.BsonDoc.new()
+                let u = spec.get_doc("u") ?? bloodb.bson.BsonDoc.new()
+                let multi = spec.get_bool("multi") ?? false
+                let upsert = spec.get_bool("upsert") ?? false
+
+                let slots = eng.dbs[di].colls[ci].matching_slots(q, !multi)
+                if slots.is_empty() && upsert {
+                    let base = bloodb.update.seed_upsert_doc(q)
+                    let _ = bloodb.update.apply_update(mut base, u, true, now_ms)
+                    let ins_doc = eng.ensure_id(move base, now_sec)
+                    let id_v = ins_doc.get("_id") ?? bloodb.bson.BsonVal.Null
+                    let u_res: Result<u64, bloodb.storage.DbError> = try eng.dbs[di].colls[ci].insert_doc(move ins_doc)
+                    match u_res {
+                        .Err(de) => {
+                            let we = bloodb.bson.BsonDoc.new()
+                            we.push_i32("index", ui.to_i32())
+                            we.push_i32("code", de.code)
+                            we.push_str("errmsg", de.errmsg)
+                            write_errs.push(bloodb.bson.BsonVal.Doc(move we))
+                        }
+                        .Ok(slot) => {
+                            matched_n = matched_n + 1i64
+                            eng.total_updates = eng.total_updates + 1u64
+                            let up_entry = bloodb.bson.BsonDoc.new()
+                            up_entry.push_i32("index", ui.to_i32())
+                            up_entry.push("_id", move id_v)
+                            upserted_arr.push(bloodb.bson.BsonVal.Doc(move up_entry))
+                            if persist {
+                                bloodb.bson.encode_wal_doc_rec_into(mut wal_buf, "ins", db_name, coll_name, eng.dbs[di].colls[ci].docs[slot])
+                            }
+                        }
+                    }
+                } else {
+                    let si: u64 = 0u64
+                    while si < slots.len() {
+                        let slot = slots[si]
+                        matched_n = matched_n + 1i64
+                        let updated_doc = eng.dbs[di].colls[ci].docs[slot].clone()
+                        let did_mod = bloodb.update.apply_update(mut updated_doc, u, false, now_ms)
+                        if did_mod {
+                            let r_err: Option<bloodb.storage.DbError> = try {
+                                eng.dbs[di].colls[ci].replace_slot(slot, move updated_doc)?
+                                .None
+                            } catch {
+                                e => .Some(e)
+                            }
+                            if r_err is .Some(de) {
+                                let we = bloodb.bson.BsonDoc.new()
+                                we.push_i32("index", ui.to_i32())
+                                we.push_i32("code", de.code)
+                                we.push_str("errmsg", de.errmsg)
+                                write_errs.push(bloodb.bson.BsonVal.Doc(move we))
+                            } else {
+                                modified_n = modified_n + 1i64
+                                eng.total_updates = eng.total_updates + 1u64
+                                if persist {
+                                    bloodb.bson.encode_wal_doc_rec_into(mut wal_buf, "rep", db_name, coll_name, eng.dbs[di].colls[ci].docs[slot])
+                                }
+                            }
+                        }
+                        si = si + 1u64
+                    }
+                }
+            }
+            ui = ui + 1u64
+        }
+        if persist && !wal_buf.is_empty() {
+            eng.append_wal_bytes(wal_buf.view_of())
+        }
+        let r = ok_doc()
+        r.push_i64("n", matched_n)
+        r.push_i64("nModified", modified_n)
+        if !upserted_arr.is_empty() { r.push_array("upserted", move upserted_arr) }
+        if !write_errs.is_empty() { r.push_array("writeErrors", move write_errs) }
+        return r
+    }
+
+    // ---------- CRUD: delete (in-place + batched WAL!) ----------
+
+    if cname == "delete" {
+        let coll_name = cmd.get_str("delete") ?? ""
+        let deletes = cmd.take_array("deletes") ?? Vec.new()
+        let deleted_n: i64 = 0i64
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            let persist = eng.persist && !eng.dbpath.is_empty()
+            let wal_buf = std.bytes.Bytes.with_capacity(if persist { deletes.len() * 96u64 } else { 0u64 })
+            let di_i: u64 = 0u64
+            while di_i < deletes.len() {
+                if deletes[di_i] is bloodb.bson.BsonVal.Doc(spec) {
+                    let q = spec.get_doc("q") ?? bloodb.bson.BsonDoc.new()
+                    let lim = spec.get_i64("limit") ?? 0i64
+                    let slots = eng.dbs[di].colls[ci].matching_slots(q, lim == 1i64)
+                    let si: u64 = 0u64
+                    while si < slots.len() {
+                        if eng.dbs[di].colls[ci].delete_slot(slots[si]) is .Some(old_d) {
+                            deleted_n = deleted_n + 1i64
+                            eng.total_deletes = eng.total_deletes + 1u64
+                            if persist {
+                                let id_fidx = old_d.find_idx("_id")
+                                if id_fidx >= 0i64 {
+                                    bloodb.bson.encode_wal_del_rec_into(mut wal_buf, db_name, coll_name, old_d.fields[id_fidx.to_u64()].val)
+                                }
+                            }
+                        }
+                        si = si + 1u64
+                    }
+                }
+                di_i = di_i + 1u64
+            }
+            if persist && !wal_buf.is_empty() {
+                eng.append_wal_bytes(wal_buf.view_of())
+            }
+        }
+        let r = ok_doc()
+        r.push_i64("n", deleted_n)
+        return r
+    }
+
+    // ---------- CRUD: findAndModify ----------
+
+    if cname == "findAndModify" || cname == "findandmodify" {
+        let coll_name = cmd.get_str("findAndModify") ?? (cmd.get_str("findandmodify") ?? "")
+        let q = cmd.get_doc("query") ?? bloodb.bson.BsonDoc.new()
+        let sort_opt = cmd.get_doc("sort")
+        let remove_flag = cmd.get_bool("remove") ?? false
+        let new_flag = cmd.get_bool("new") ?? false
+        let upsert_flag = cmd.get_bool("upsert") ?? false
+        let proj_opt = cmd.get_doc("fields")
+        let upd_opt = cmd.get_doc("update")
+
+        let (di, ci) = eng.ensure_coll_ids(db_name, coll_name)
+        let slots = eng.dbs[di].colls[ci].matching_slots(q, sort_opt.is_none())
+        let chosen_slot: i64 = -1i64
+        if !slots.is_empty() {
+            if sort_opt is .Some(sort_spec) {
+                let best_s = slots[0u64]
+                let si: u64 = 1u64
+                while si < slots.len() {
+                    if bloodb.query.compare_docs_by_sort(eng.dbs[di].colls[ci].docs[slots[si]], eng.dbs[di].colls[ci].docs[best_s], sort_spec) == std.Ordering.Less {
+                        best_s = slots[si]
+                    }
+                    si = si + 1u64
+                }
+                chosen_slot = best_s.to_i64()
+            } else {
+                chosen_slot = slots[0u64].to_i64()
+            }
+        }
+
+        let ret_val: Option<bloodb.bson.BsonDoc> = .None
+        let last_err = bloodb.bson.BsonDoc.new()
+        if chosen_slot >= 0i64 {
+            let slot = chosen_slot.to_u64()
+            let orig = eng.dbs[di].colls[ci].docs[slot].clone()
+            if remove_flag {
+                let _ = eng.dbs[di].colls[ci].delete_slot(slot)
+                eng.total_deletes = eng.total_deletes + 1u64
+                ret_val = .Some(orig.clone())
+                last_err.push_i32("n", 1i32)
+                if eng.persist {
+                    let id_fidx = orig.find_idx("_id")
+                    if id_fidx >= 0i64 {
+                        let wb = std.bytes.Bytes.with_capacity(96u64)
+                        bloodb.bson.encode_wal_del_rec_into(mut wb, db_name, coll_name, orig.fields[id_fidx.to_u64()].val)
+                        eng.append_wal_bytes(wb.view_of())
+                    }
+                }
+            } else if upd_opt is .Some(upd_doc) {
+                let updated = orig.clone()
+                let _ = bloodb.update.apply_update(mut updated, upd_doc, false, now_ms)
+                let r_err: Option<bloodb.storage.DbError> = try {
+                    eng.dbs[di].colls[ci].replace_slot(slot, updated.clone())?
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                if r_err is .Some(de) {
+                    return err_doc(de.code, de.code_name, de.errmsg)
+                }
+                eng.total_updates = eng.total_updates + 1u64
+                ret_val = .Some(if new_flag { updated } else { orig })
+                last_err.push_i32("n", 1i32)
+                last_err.push_bool("updatedExisting", true)
+                if eng.persist {
+                    let wb = std.bytes.Bytes.with_capacity(256u64)
+                    bloodb.bson.encode_wal_doc_rec_into(mut wb, "rep", db_name, coll_name, eng.dbs[di].colls[ci].docs[slot])
+                    eng.append_wal_bytes(wb.view_of())
+                }
+            }
+        } else if upsert_flag {
+            if upd_opt is .Some(upd_doc) {
+                let base = bloodb.update.seed_upsert_doc(q)
+                let _ = bloodb.update.apply_update(mut base, upd_doc, true, now_ms)
+                let ins_doc = eng.ensure_id(move base, now_sec)
+                let ins_res: Result<u64, bloodb.storage.DbError> = try eng.dbs[di].colls[ci].insert_doc(ins_doc.clone())
+                if ins_res is .Ok(slot) {
+                    eng.total_inserts = eng.total_inserts + 1u64
+                    if new_flag { ret_val = .Some(move ins_doc) }
+                    last_err.push_i32("n", 1i32)
+                    last_err.push_bool("updatedExisting", false)
+                    if eng.persist {
+                        let wb = std.bytes.Bytes.with_capacity(256u64)
+                        bloodb.bson.encode_wal_doc_rec_into(mut wb, "ins", db_name, coll_name, eng.dbs[di].colls[ci].docs[slot])
+                        eng.append_wal_bytes(wb.view_of())
+                    }
+                }
+            }
+        } else {
+            last_err.push_i32("n", 0i32)
+        }
+        let r = ok_doc()
+        r.push_doc("lastErrorObject", move last_err)
+        if ret_val is .Some(rv) {
+            let projected = match proj_opt {
+                .Some(p) => bloodb.query.apply_projection(rv, p),
+                .None => rv,
+            }
+            r.push_doc("value", move projected)
+        } else {
+            r.push_null("value")
+        }
+        return r
+    }
+
+    // ---------- Queries: count & distinct ----------
+
+    if cname == "count" {
+        let coll_name = cmd.get_str("count") ?? ""
+        eng.total_queries = eng.total_queries + 1u64
+        let filter = cmd.get_doc("query") ?? bloodb.bson.BsonDoc.new()
+        let skip_i = cmd.get_i64("skip") ?? 0i64
+        let limit_i = cmd.get_i64("limit") ?? 0i64
+        let cnt: i64 = 0i64
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            if filter.is_empty() {
+                cnt = eng.dbs[di].colls[ci].live_count.to_i64()
+            } else {
+                let slots = eng.dbs[di].colls[ci].matching_slots(filter, false)
+                cnt = slots.len().to_i64()
+            }
+        }
+        if skip_i > 0i64 { cnt = if cnt > skip_i { cnt - skip_i } else { 0i64 } }
+        if limit_i > 0i64 && cnt > limit_i { cnt = limit_i }
+        let r = ok_doc()
+        r.push_i64("n", cnt)
+        return r
+    }
+
+    if cname == "distinct" {
+        let coll_name = cmd.get_str("distinct") ?? ""
+        let key = cmd.get_str("key") ?? ""
+        eng.total_queries = eng.total_queries + 1u64
+        let filter = cmd.get_doc("query") ?? bloodb.bson.BsonDoc.new()
+        let seen: Set<str> = Set.new()
+        let vals: Vec<bloodb.bson.BsonVal> = Vec.new()
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            let slots = eng.dbs[di].colls[ci].matching_slots(filter, false)
+            let i: u64 = 0u64
+            while i < slots.len() {
+                let s = slots[i]
+                if bloodb.bson.get_path(eng.dbs[di].colls[ci].docs[s], key) is .Some(v) {
+                    match v {
+                        bloodb.bson.BsonVal.Array(arr) => {
+                            let k: u64 = 0u64
+                            while k < arr.len() {
+                                let ck = bloodb.bson.canonical_key(arr[k])
+                                if seen.insert(move ck) { vals.push(arr[k].clone()) }
+                                k = k + 1u64
+                            }
+                        }
+                        other => {
+                            let ck = bloodb.bson.canonical_key(other)
+                            if seen.insert(move ck) { vals.push(move other) }
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        let r = ok_doc()
+        r.push_array("values", move vals)
+        return r
+    }
+
+    // ---------- Indexing: createIndexes, listIndexes, dropIndexes ----------
+
+    if cname == "createIndexes" {
+        let coll_name = cmd.get_str("createIndexes") ?? ""
+        let idxs = cmd.get_array("indexes") ?? Vec.new()
+        let (di, ci) = eng.ensure_coll_ids(db_name, coll_name)
+        let before = eng.dbs[di].colls[ci].indexes.len().to_i64()
+
+        let i: u64 = 0u64
+        while i < idxs.len() {
+            if idxs[i] is bloodb.bson.BsonVal.Doc(spec) {
+                let key_doc = spec.get_doc("key") ?? bloodb.bson.BsonDoc.new()
+                let name = spec.get_str("name") ?? default_index_name(key_doc)
+                let unique = spec.get_bool("unique") ?? false
+                let idx_err: Option<bloodb.storage.DbError> = try {
+                    let added = eng.dbs[di].colls[ci].create_index(name, key_doc, unique)?
+                    if added && eng.persist {
+                        let rec = bloodb.bson.BsonDoc.new()
+                        rec.push_str("op", "idx")
+                        rec.push_str("db", db_name)
+                        rec.push_str("coll", coll_name)
+                        rec.push_str("name", name)
+                        rec.push_bool("unique", unique)
+                        rec.push_doc("key", key_doc.clone())
+                        eng.append_wal(rec)
+                    }
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                if idx_err is .Some(de) {
+                    return err_doc(de.code, de.code_name, de.errmsg)
+                }
+            }
+            i = i + 1u64
+        }
+        let after = eng.dbs[di].colls[ci].indexes.len().to_i64()
+        let r = ok_doc()
+        r.push_i64("numIndexesBefore", before)
+        r.push_i64("numIndexesAfter", after)
+        r.push_bool("createdCollectionAutomatically", false)
+        return r
+    }
+
+    if cname == "listIndexes" {
+        let coll_name = cmd.get_str("listIndexes") ?? ""
+        let out: Vec<bloodb.bson.BsonDoc> = Vec.new()
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            let i: u64 = 0u64
+            while i < eng.dbs[di].colls[ci].indexes.len() {
+                let row = bloodb.bson.BsonDoc.new()
+                row.push_i32("v", 2i32)
+                row.push_doc("key", eng.dbs[di].colls[ci].indexes[i].keys.clone())
+                row.push_str("name", eng.dbs[di].colls[ci].indexes[i].name)
+                if eng.dbs[di].colls[ci].indexes[i].unique { row.push_bool("unique", true) }
+                out.push(move row)
+                i = i + 1u64
+            }
+        }
+        return build_cursor_resp(mut eng, "${db_name}.${coll_name}", move out, 1000u64, true, false)
+    }
+
+    if cname == "dropIndexes" {
+        let coll_name = cmd.get_str("dropIndexes") ?? ""
+        let idx_name = cmd.get_str("index") ?? ""
+        let before: i64 = 1i64
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            before = eng.dbs[di].colls[ci].indexes.len().to_i64()
+            let derr: Option<bloodb.storage.DbError> = try {
+                let dropped = eng.dbs[di].colls[ci].drop_index(idx_name)?
+                if dropped && eng.persist {
+                    let rec = bloodb.bson.BsonDoc.new()
+                    rec.push_str("op", "dropIdx")
+                    rec.push_str("db", db_name)
+                    rec.push_str("coll", coll_name)
+                    rec.push_str("name", idx_name)
+                    eng.append_wal(rec)
+                }
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if derr is .Some(de) {
+                return err_doc(de.code, de.code_name, de.errmsg)
+            }
+        }
+        let r = ok_doc()
+        r.push_i64("nIndexesWas", before)
+        return r
+    }
+
+    // ---------- Analytics: aggregate (filter-pushdown on leading $match!) ----------
+
+    if cname == "aggregate" {
+        let coll_name = cmd.get_str("aggregate") ?? ""
+        eng.total_queries = eng.total_queries + 1u64
+        let pipeline = cmd.take_array("pipeline") ?? Vec.new()
+        let batch_i = match cmd.get_doc("cursor") {
+            .Some(cd) => cd.get_i64("batchSize") ?? 0i64,
+            .None => 0i64,
+        }
+        let input_docs: Vec<bloodb.bson.BsonDoc> = Vec.new()
+        let start_stage: u64 = 0u64
+        if eng.find_coll_ids(db_name, coll_name) is .Some((di, ci)) {
+            // Leading $match pushdown: filter BEFORE cloning documents (and use indexes if available!)
+            let pushed_match = false
+            if !pipeline.is_empty() {
+                if pipeline[0u64] is bloodb.bson.BsonVal.Doc(st0) {
+                    if st0.get_doc("$$match") is .Some(mfilter) {
+                        pushed_match = true
+                        start_stage = 1u64
+                        let slots = eng.dbs[di].colls[ci].matching_slots(mfilter, false)
+                        input_docs.reserve(slots.len())
+                        let i: u64 = 0u64
+                        while i < slots.len() {
+                            input_docs.push(eng.dbs[di].colls[ci].docs[slots[i]].clone())
+                            i = i + 1u64
+                        }
+                    }
+                }
+            }
+            if !pushed_match {
+                input_docs.reserve(eng.dbs[di].colls[ci].live_count)
+                let i: u64 = 0u64
+                while i < eng.dbs[di].colls[ci].docs.len() {
+                    if eng.dbs[di].colls[ci].alive[i] {
+                        input_docs.push(eng.dbs[di].colls[ci].docs[i].clone())
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        let rem_pipe = if start_stage == 0u64 {
+            pipeline
+        } else {
+            let rp: Vec<bloodb.bson.BsonVal> = Vec.with_capacity(pipeline.len() - start_stage)
+            let pi = start_stage
+            while pi < pipeline.len() {
+                rp.push(pipeline[pi].clone())
+                pi = pi + 1u64
+            }
+            rp
+        }
+        let out = bloodb.aggregate.run_pipeline(move input_docs, rem_pipe)
+        let bsz = if batch_i > 0i64 { batch_i.to_u64() } else { 0u64 }
+        return build_cursor_resp(mut eng, "${db_name}.${coll_name}", move out, bsz, false, false)
+    }
+
+    err_doc(59i32, "CommandNotFound", "no such command: '${cname}'")
+}
